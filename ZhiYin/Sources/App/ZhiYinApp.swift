@@ -538,6 +538,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         // Build environment: inherit system env, add bundled paths if available
         var env = ProcessInfo.processInfo.environment
         if let pkgs = Self.bundledPackages {
+            // Keep the signed bundle immutable and use its tested dependencies.
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            env["PYTHONNOUSERSITE"] = "1"
             // Prepend bundled packages to PYTHONPATH so they take priority
             let existing = env["PYTHONPATH"] ?? ""
             env["PYTHONPATH"] = existing.isEmpty ? pkgs : "\(pkgs):\(existing)"

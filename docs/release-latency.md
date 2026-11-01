@@ -127,3 +127,33 @@ seven fake-inference server tests, 34 hallucination checks and 33 numeral checks
 passed. The installed app was left running unchanged; microphone capture,
 hotkey handling and target-app paste have not been manually exercised with
 this branch's app binary.
+
+## 1.0.6 release-package verification
+
+The subsequent independent trial kept the installed model and MLX Audio 0.2.10,
+and was manually exercised for microphone capture, recording-stop behavior and
+text insertion. The production release keeps the original hotkey implementation
+and application identity; it does not include the trial profile or its defaults.
+
+The 1.0.6 distribution package was then tested using its own Python runtime and
+packages against an isolated copy of the installed 1.0.5 server. All six recordings
+matched 1.0.5 exactly, including the withheld preview tail, and each preview session
+was retired. Every packaged Python dependency version matched the installed app,
+and the FunASR implementation was byte-identical. The bundled CLI started, and
+the package's code signature remained valid after model loading and replay.
+The installed application files, port file and development environment were
+unchanged. These checks do not establish accuracy for all possible recordings.
+
+To package an update with the tested dependency set, without pip upgrades:
+
+```sh
+ZHIYIN_RUNTIME_SOURCE=/Applications/ZhiYin.app \
+  ZHIYIN_SKIP_FINDER_LAYOUT=1 bash scripts/make-dmg.sh
+```
+
+The source app is only read. The DMG contains the normal `com.zhiyin.app` app;
+cached speech weights remain outside the installer, as in 1.0.5. Verify the final
+DMG's Apple notarization ticket and mounted app's Gatekeeper assessment before
+publishing. The current in-app updater discovers GitHub's latest release and
+opens its DMG download; installation still follows the existing drag-to-Applications
+flow rather than a silent in-place update.

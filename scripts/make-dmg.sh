@@ -3,10 +3,13 @@ set -euo pipefail
 
 # ZhiYin Release DMG Packaging Script
 # Usage: ./scripts/make-dmg.sh
+# To preserve an already-tested dependency set without running pip:
+#   ZHIYIN_RUNTIME_SOURCE=/Applications/ZhiYin.app ./scripts/make-dmg.sh
+# ZHIYIN_SKIP_FINDER_LAYOUT=1 skips the optional Finder window customization.
 #
 # Produces a signed .dmg with bundled Python runtime and dependencies.
 # STT models are NOT bundled — they download automatically on first launch.
-# Not notarized — users bypass Gatekeeper with: xattr -cr ZhiYin.app
+# Notarized when the 'zhiyin' Keychain profile is available.
 #
 # ── PACKAGING NOTES (lessons learned) ────────────────────────────────────────
 #
@@ -52,6 +55,14 @@ RESOURCES="${CONTENTS}/Resources"
 
 # Python runtime (standalone, from uv)
 PYTHON_SRC="$HOME/.local/share/uv/python/cpython-3.12.7-macos-aarch64-none"
+RUNTIME_SOURCE="${ZHIYIN_RUNTIME_SOURCE:-}"
+if [[ -n "$RUNTIME_SOURCE" ]]; then
+    [[ -f "$RUNTIME_SOURCE/Contents/Resources/python-runtime/bin/python3" ]] || { echo "Missing source Python runtime" >&2; exit 1; }
+    [[ -f "$RUNTIME_SOURCE/Contents/Resources/python-packages/mlx_audio/stt/models/funasr/funasr.py" ]] || { echo "Missing original FunASR implementation" >&2; exit 1; }
+    PYTHONPATH="$RUNTIME_SOURCE/Contents/Resources/python-packages" PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 \
+        "$RUNTIME_SOURCE/Contents/Resources/python-runtime/bin/python3" -c \
+        'from importlib.metadata import version; assert version("mlx-audio") == "0.2.10", "Expected original MLX Audio 0.2.10"'
+fi
 
 echo "=== Building ${APP_NAME} v${VERSION} ==="
 
@@ -93,9 +104,19 @@ echo "  ✓ App bundle"
 # ── Step 3: Bundle Python server scripts ─────────────────────────────────────
 echo "[3/7] Bundling Python server..."
 cp -R python "${RESOURCES}/python"
+find "${RESOURCES}/python" -type d -name __pycache__ -prune -exec rm -rf {} +
 echo "  ✓ STT server scripts"
 
 # ── Step 4: Bundle Python 3.12 runtime ───────────────────────────────────────
+if [[ -n "$RUNTIME_SOURCE" ]]; then
+    echo "[4/7] Copying the tested Python runtime (source app stays untouched)..."
+    mkdir -p "${RESOURCES}/python-runtime" "${RESOURCES}/python-packages"
+    cp -cR "$RUNTIME_SOURCE/Contents/Resources/python-runtime/." "${RESOURCES}/python-runtime/" 2>/dev/null \
+        || cp -R "$RUNTIME_SOURCE/Contents/Resources/python-runtime/." "${RESOURCES}/python-runtime/"
+    echo "[5/7] Copying the original dependency set; no pip installs or upgrades..."
+    cp -cR "$RUNTIME_SOURCE/Contents/Resources/python-packages/." "${RESOURCES}/python-packages/" 2>/dev/null \
+        || cp -R "$RUNTIME_SOURCE/Contents/Resources/python-packages/." "${RESOURCES}/python-packages/"
+else
 echo "[4/7] Bundling Python 3.12 runtime..."
 PYTHON_DEST="${RESOURCES}/python-runtime"
 if [ ! -d "$PYTHON_SRC" ]; then
@@ -198,6 +219,7 @@ PKGS_DEST="${RESOURCES}/python-packages"
 cp -R "$SP" "$PKGS_DEST"
 rm -rf "$TMPVENV"
 echo "  ✓ Python packages ($(du -sh "$PKGS_DEST" | cut -f1))"
+fi
 
 # ── Step 6: Code sign ────────────────────────────────────────────────────────
 echo "[6/7] Code signing..."
@@ -208,6 +230,11 @@ if [ -z "$SIGN_IDENTITY" ]; then
     SIGN_IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null | grep "Apple Development" | head -1 | sed 's/.*"\(.*\)".*/\1/')
 fi
 if [ -n "$SIGN_IDENTITY" ]; then
+    if [[ -n "$RUNTIME_SOURCE" ]]; then
+        # Copied runtime binaries retain their original timestamped Developer ID
+        # signatures. Only the new native executables and outer seal change.
+        codesign --force --sign "$SIGN_IDENTITY" --options runtime --timestamp "${RESOURCES}/bin/zhiyin-stt"
+    else
     # Sign all binaries inside the bundle (required for notarization)
     echo "  Signing embedded binaries..."
     # Sign .so and .dylib files
@@ -222,13 +249,15 @@ if [ -n "$SIGN_IDENTITY" ]; then
     BIN_COUNT=$(find "${APP_BUNDLE}" \( -name "*.so" -o -name "*.dylib" \) | wc -l | tr -d ' ')
     EXEC_COUNT=$(find "${APP_BUNDLE}" -type f -perm +111 -exec file {} \; | grep -c "Mach-O")
     echo "  ✓ Signed $BIN_COUNT shared libs + $EXEC_COUNT executables"
+    fi
     # Sign the main app bundle
-    codesign --force --sign "$SIGN_IDENTITY" --deep --options runtime --timestamp --entitlements "$ENTITLEMENTS" --identifier "$BUNDLE_ID" "${APP_BUNDLE}"
+    codesign --force --sign "$SIGN_IDENTITY" --options runtime --timestamp --entitlements "$ENTITLEMENTS" --identifier "$BUNDLE_ID" "${APP_BUNDLE}"
     echo "  ✓ Signed with: $SIGN_IDENTITY"
 else
     codesign --force --sign - --deep --identifier "$BUNDLE_ID" "${APP_BUNDLE}"
     echo "  ⚠ Ad-hoc signed"
 fi
+codesign --verify --deep --strict "${APP_BUNDLE}"
 
 # ── Step 7: Create DMG with drag-to-Applications layout ──────────────────────
 echo "[7/7] Creating DMG (this takes a while)..."
@@ -252,7 +281,9 @@ MOUNT_DIR=$(hdiutil attach "$TEMP_DMG" -readwrite -noverify | grep "/Volumes/" |
 if [ -n "$MOUNT_DIR" ]; then
     # Use AppleScript to set icon positions and window appearance
     # This may timeout on headless/busy systems — that's OK, layout is cosmetic only
-    if timeout 15 osascript <<'APPLESCRIPT' 2>/dev/null; then
+    if [[ "${ZHIYIN_SKIP_FINDER_LAYOUT:-0}" == "1" ]]; then
+        echo "  Finder layout skipped by request"
+    elif timeout 15 osascript <<'APPLESCRIPT' 2>/dev/null; then
 tell application "Finder"
     tell disk "ZhiYin"
         open
