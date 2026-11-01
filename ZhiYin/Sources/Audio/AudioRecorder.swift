@@ -466,7 +466,9 @@ class AudioRecorder {
                 sample /= Float32(inputChannels)
                 let scaled = max(-32768.0, min(32767.0, sample * 32767.0))
                 outputBuf[i] = Int16(scaled)
-                accumulatedSamples.append(sample)
+                // Stream the exact waveform decoded from our Int16 WAV. This
+                // makes safe, byte-for-byte final-pass cache reuse possible.
+                accumulatedSamples.append(Float32(outputBuf[i]) / 32768.0)
                 capturedPeak = max(capturedPeak, abs(sample))
                 capturedSampleCount += 1
             }
@@ -487,7 +489,7 @@ class AudioRecorder {
                 sample /= Float32(inputChannels)
                 let scaled = max(-32768.0, min(32767.0, sample * 32767.0))
                 outputBuf[i] = Int16(scaled)
-                accumulatedSamples.append(sample)
+                accumulatedSamples.append(Float32(outputBuf[i]) / 32768.0)
                 capturedPeak = max(capturedPeak, abs(sample))
                 capturedSampleCount += 1
             }

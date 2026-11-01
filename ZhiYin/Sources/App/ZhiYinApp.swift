@@ -952,6 +952,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
     }
 
     private func performAIReplyStop() {
+        let trace = LatencyTrace(mode: "ai_reply")
         cancelSafetyTimer()
         cancelMemoryMonitor()
         stopBlinkTimer()
@@ -970,6 +971,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             aiReplyScreenshot = nil
             aiSelectedAgent = nil
             aiReplySetupTask = nil
+            trace.finish("too_short")
             return
         }
 
@@ -978,22 +980,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         RecordingOverlayController.shared.showAIGenerating()
 
         let audioURL = audioRecorder?.stopRecording()
-        let remainingSamples = audioRecorder?.drainNewSamples()
+        trace.mark("capture_stop")
 
         Task {
-            // Send remaining audio
-            if let remainingSamples = remainingSamples {
-                try? await transcriber?.sendChunk(samples: remainingSamples)
-            }
-            await lastChunkTask?.value
-            lastChunkTask = nil
-
-            // Transcribe voice intent (same Final Touch path)
+            // The WAV is complete; no final preview upload or DELETE is needed.
             var intentText: String?
-            await transcriber?.cancelSession()
             if let audioURL = audioURL {
-                intentText = try? await transcriber?.transcribe(audioURL: audioURL)
-                print("AI Reply: intent transcribed: \(intentText ?? "")")
+                intentText = try? await transcriber?.transcribe(audioURL: audioURL, replacingSession: true, trace: trace)
+            } else {
+                await transcriber?.cancelSession()
             }
 
             guard let intent = intentText, !intent.isEmpty else {
@@ -1007,11 +1002,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
                     self.aiSelectedAgent = nil
                 }
                 audioRecorder?.cleanup()
+                trace.finish("empty_or_failed")
                 return
             }
 
             // Wait for screenshot + agent selection to finish (may still be running if user was very fast)
             await self.aiReplySetupTask?.value
+            trace.mark("agent_setup_wait")
 
             // Generate LLM reply
             await MainActor.run {
@@ -1027,6 +1024,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
                 )
                 print("AI Reply: generated reply (\(reply.count) chars) using agent '\(agent?.name ?? "legacy")'")
 
+                trace.mark("ai_generation")
+
                 // Save user's voice intent to history for debugging
                 let duration = self.recordingStartTime.map { Date().timeIntervalSince($0) } ?? 0
                 await MainActor.run {
@@ -1037,8 +1036,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
                     )
                 }
 
+                trace.mark("history_save")
                 await MainActor.run {
-                    let injected = self.textInjector?.injectText(reply) ?? false
+                    let injected = self.textInjector?.injectText(reply, onPastePosted: {
+                        trace.mark("paste_event")
+                        trace.finish("ok")
+                    }) ?? false
+                    if !injected { trace.finish("paste_unavailable") }
                     if injected {
                         self.flashStatus("AI: Done", icon: "checkmark.circle")
                     } else {
@@ -1058,6 +1062,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
                     errorMsg = error.localizedDescription
                 }
                 print("AI Reply: generation failed: \(errorMsg)")
+                trace.finish("ai_failed")
 
                 await MainActor.run {
                     RecordingOverlayController.shared.showAIError(message: errorMsg)
@@ -1101,6 +1106,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
 
     /// Executes the actual stop sequence after state has transitioned to .stopping.
     private func performStop(reason: StopReason) {
+        let trace = LatencyTrace(mode: "stt")
         // Cancel safety timers immediately for ALL stop reasons
         cancelSafetyTimer()
         cancelMemoryMonitor()
@@ -1129,6 +1135,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             aiReplySetupTask = nil
             print("RecordingState: stopping(userCancel) -> idle")
             print("Recording cancelled")
+            trace.finish("cancelled")
             return
         }
 
@@ -1145,6 +1152,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             aiSelectedAgent = nil
             print("RecordingState: stopping(userRelease) -> idle (too short)")
             print("Recording too short, ignored")
+            trace.finish("too_short")
             return
         }
 
@@ -1161,66 +1169,35 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             RecordingOverlayController.shared.showTranscribing()
         }
 
-        // Stop audio engine first, then drain — stopping ensures the callback
-        // won't add more samples, so drain gets everything including the very end.
+        // Closing the WAV captures the complete tail, including unsent samples.
         let audioURL = audioRecorder?.stopRecording()
-        let remainingSamples = audioRecorder?.drainNewSamples()
+        trace.mark("capture_stop")
+        let duration = self.recordingStartTime.map { Date().timeIntervalSince($0) } ?? 0
 
         print("Recording stopped (\(reason)), finalizing transcription...")
 
         Task {
-            // Send remaining samples to server before finalizing
-            if let remainingSamples = remainingSamples {
-                try? await transcriber?.sendChunk(samples: remainingSamples)
-            }
-
-            // Wait for the last in-flight chunk upload to complete.
-            // Without this, the last timer-fired sendChunk may still be in
-            // flight when finalizeSession pops the session, losing audio.
-            await lastChunkTask?.value
-            lastChunkTask = nil
-
             var text: String?
-            // Final Touch is now always on. The streaming-only "else" branch
-            // below is preserved as dead code — flip this back to a UserDefaults
-            // read if/when streaming quality matures enough to justify the
-            // latency tradeoff.
-            let finalTouch = true
-
-            if finalTouch {
-                // Final Touch ON: upload whole audio for best accuracy
-                // (streaming was only for real-time preview)
-                await transcriber?.cancelSession()
-                if let audioURL = audioURL {
-                    do {
-                        text = try await transcriber?.transcribe(audioURL: audioURL)
-                        print("Final Touch result: \(text ?? "")")
-                    } catch {
-                        print("Final Touch failed: \(error)")
-                    }
+            if let audioURL = audioURL {
+                do {
+                    text = try await transcriber?.transcribe(audioURL: audioURL, replacingSession: true, trace: trace)
+                } catch {
+                    print("Final transcription failed: \(error)")
                 }
             } else {
-                // Normal: streaming segments + tail (fast)
-                if transcriber?.activeSessionId != nil {
-                    text = try? await transcriber?.finalizeSession(mode: "quick")
-                    print("Streaming result: \(text ?? "")")
-                }
-                // Fallback: file upload if empty
-                if text == nil || text?.isEmpty == true, let audioURL = audioURL {
-                    text = try? await transcriber?.transcribe(audioURL: audioURL)
-                }
+                await transcriber?.cancelSession()
             }
-
-            // Calculate recording duration
-            let duration = self.recordingStartTime.map { Date().timeIntervalSince($0) } ?? 0
 
             if let text = text, !text.isEmpty {
                 var processed = await self.processText(text)
+                trace.mark("postprocess")
 
                 // Save to history (before upgrade notices corrupt the text)
                 await MainActor.run {
                     HistoryStore.shared.save(text: text, duration: duration, tempAudioURL: audioURL)
                 }
+
+                trace.mark("history_save")
 
                 // Track usage and wrap text with upgrade notice if over limit.
                 // Inert while UsageTracker.monetizationEnabled is false — ZhiYin is
@@ -1235,9 +1212,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
                     }
                 }
 
+                let finalText = processed
                 await MainActor.run {
                     // Paste FIRST while target app still has focus, then dismiss overlay
-                    let injected = textInjector?.injectText(processed) ?? false
+                    let injected = textInjector?.injectText(finalText, onPastePosted: {
+                        trace.mark("paste_event")
+                        trace.finish("ok")
+                    }) ?? false
+                    if !injected { trace.finish("paste_unavailable") }
                     if injected {
                         flashStatus("\u{2713} Done", icon: "checkmark.circle")
                     } else {
@@ -1254,6 +1236,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
                 // transcription here — both end with empty text — so say which it
                 // was. Otherwise the app looks broken and the microphone's mute
                 // switch is the last thing anyone thinks to check.
+                trace.finish("empty_or_failed")
                 let wasSilent = self.audioRecorder?.capturedOnlySilence ?? false
                 await MainActor.run {
                     if wasSilent {
@@ -1346,48 +1329,56 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
 
     private var chunkTimer: Timer?
     private var lastChunkTask: Task<Void, Never>?
+    private var streamingStartTask: Task<Void, Never>?
+    private var streamingGeneration = UUID()
 
     private func startStreamingTranscription() {
-        // Start a session on the server (VAD + chunked upload)
-        Task {
+        let generation = UUID()
+        streamingGeneration = generation
+        streamingStartTask = Task { @MainActor in
             do {
-                let sessionId = try await transcriber?.startSession()
-                print("VAD session started: \(sessionId ?? "nil")")
+                _ = try await transcriber?.startSession()
+                guard !Task.isCancelled, generation == self.streamingGeneration,
+                      case .recording = self.recordingState else { return }
+                let timer = Timer(timeInterval: 0.2, target: self,
+                                  selector: #selector(sendAudioChunk), userInfo: nil, repeats: true)
+                self.chunkTimer = timer
+                RunLoop.main.add(timer, forMode: .common)
             } catch {
-                print("Failed to start session: \(error)")
-                return
-            }
-
-            // Send audio chunks every 0.3s — server runs VAD and returns transcribed text
-            await MainActor.run {
-                self.chunkTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
-                    self?.sendAudioChunk()
-                }
+                if !Task.isCancelled { print("Failed to start preview session: \(error)") }
             }
         }
     }
 
     private func stopStreamingTranscription() {
+        streamingGeneration = UUID()
         chunkTimer?.invalidate()
         chunkTimer = nil
+        streamingStartTask?.cancel()
+        streamingStartTask = nil
+        lastChunkTask?.cancel()
+        lastChunkTask = nil
     }
 
-    /// Send new audio chunk to server. Server runs VAD, auto-transcribes completed sentences,
-    /// and returns accumulated text in the response.
-    private func sendAudioChunk() {
-        guard case .recording = recordingState else { return }
+    /// One upload at a time preserves order and leaves unsent audio in the recorder.
+    /// Finalization uses the complete WAV, so a failed preview never loses final audio.
+    @objc private func sendAudioChunk() {
+        guard case .recording = recordingState, lastChunkTask == nil else { return }
         guard let samples = audioRecorder?.drainNewSamples() else { return }
-
-        lastChunkTask = Task {
+        let generation = streamingGeneration
+        lastChunkTask = Task { @MainActor in
+            defer {
+                if generation == self.streamingGeneration { self.lastChunkTask = nil }
+            }
             do {
                 let result = try await transcriber?.sendChunk(samples: samples)
+                guard !Task.isCancelled, generation == self.streamingGeneration,
+                      case .recording = self.recordingState else { return }
                 if let text = result?.text, !text.isEmpty {
-                    await MainActor.run {
-                        RecordingOverlayController.shared.updateText(text)
-                    }
+                    RecordingOverlayController.shared.updateText(text)
                 }
             } catch {
-                // Silently ignore chunk errors
+                // The authoritative WAV remains available even if preview fails.
             }
         }
     }

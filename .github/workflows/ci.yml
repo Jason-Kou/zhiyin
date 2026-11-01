@@ -35,6 +35,9 @@ jobs:
       - name: Numeral conversion unit tests
         run: python python/test_numerals.py
 
+      - name: Final-pass chunk planning and cache isolation
+        run: python python/test_inference_cache.py
+
       - name: Shell script syntax
         run: |
           for s in scripts/*.sh; do bash -n "$s"; done

@@ -2,6 +2,7 @@ import Foundation
 
 /// STT transcriber — streams audio chunks to server, VAD detects sentence boundaries,
 /// server auto-transcribes completed sentences.
+@MainActor
 class SenseVoiceTranscriber {
     private var serverURL: String { ServerConfig.baseURL }
     private let session: URLSession
@@ -17,10 +18,20 @@ class SenseVoiceTranscriber {
 
     // MARK: - Legacy (full file upload)
 
-    func transcribe(audioURL: URL) async throws -> String {
+    func transcribe(audioURL: URL, replacingSession: Bool = false, trace: LatencyTrace? = nil) async throws -> String {
         let url = URL(string: "\(serverURL)/transcribe")!
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
+        if replacingSession, let sessionId = activeSessionId {
+            // The full WAV contains the tail already. Retire preview work and
+            // reuse its verified chunks in the same request, without a DELETE
+            // round trip or another chunk upload after key release.
+            activeSessionId = nil
+            request.setValue(sessionId, forHTTPHeaderField: "X-ZhiYin-Session-ID")
+        }
+        if let trace {
+            request.setValue(trace.id, forHTTPHeaderField: "X-ZhiYin-Request-ID")
+        }
 
         let boundary = UUID().uuidString
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
@@ -33,13 +44,16 @@ class SenseVoiceTranscriber {
         body.append(audioData)
         body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
         request.httpBody = body
+        trace?.mark("request_prepare")
 
         let (data, response) = try await session.data(for: request)
+        trace?.mark("recognition_request")
         guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
             throw TranscriberError.serverError
         }
 
         let json = try JSONDecoder().decode(TranscribeResponse.self, from: data)
+        trace?.mark("response_decode")
         return json.text
     }
 
@@ -56,6 +70,12 @@ class SenseVoiceTranscriber {
         }
 
         let json = try JSONDecoder().decode(SessionStartResponse.self, from: data)
+        if Task.isCancelled {
+            // A quick key release may race the session-start response. Never
+            // publish that old session into the next recording.
+            Task { await self.deleteSession(json.session_id) }
+            throw CancellationError()
+        }
         activeSessionId = json.session_id
         return json.session_id
     }
@@ -122,6 +142,10 @@ class SenseVoiceTranscriber {
     func cancelSession() async {
         guard let sessionId = activeSessionId else { return }
         activeSessionId = nil
+        await deleteSession(sessionId)
+    }
+
+    private func deleteSession(_ sessionId: String) async {
         guard let url = URL(string: "\(serverURL)/stream/\(sessionId)") else { return }
         var request = URLRequest(url: url)
         request.httpMethod = "DELETE"

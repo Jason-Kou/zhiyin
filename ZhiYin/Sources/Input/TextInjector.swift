@@ -35,7 +35,7 @@ class TextInjector {
     /// Saves and restores the original clipboard content after pasting.
     /// Returns true if injection was attempted, false if permissions missing.
     @discardableResult
-    func injectText(_ text: String) -> Bool {
+    func injectText(_ text: String, onPastePosted: (() -> Void)? = nil) -> Bool {
         guard !text.isEmpty else { return false }
 
         guard TextInjector.hasAccessibilityPermission() else {
@@ -75,6 +75,7 @@ class TextInjector {
             Self.log("simulating Cmd+V now, changeCount=\(pasteboard.changeCount)")
             self.simulatePaste()
             Self.log("Cmd+V posted")
+            onPastePosted?()
         }
 
         // Restore original clipboard after 2s (give target app plenty of time to process)

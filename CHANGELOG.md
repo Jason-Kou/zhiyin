@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+- Speech previews now precompute stable FunASR chunks using the full-file recognition rules. On key release, the complete WAV is still checked; only chunks with identical audio and recognition settings reuse their earlier result. Changed boundaries, unsent tail audio and missing previews run normal inference. Stable previews wait for a longer pause to preserve final-pass context.
+- Key release no longer uploads a redundant preview tail or waits for a separate session-delete request. Preview uploads are serialized, and cancelled/queued preview work stops before starting another chunk.
+
+### Added
+- Rotating local latency logs in `~/.zhiyin/logs/`: client recording-stop, request, postprocessing, history-save and paste-event stages, plus server queue, VAD, inference and cache-reuse statistics joined by request ID. These new logs contain no transcript, audio or prompt content.
+- A real-time replay harness (`python/test_release_latency.py`) checks exact final-text equality, unsent-tail handling and release latency against full-file recognition.
+
 ## [1.0.5] - 2026-08-16
 
 ### Added

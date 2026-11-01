@@ -10,6 +10,7 @@ Architecture:
 """
 
 import asyncio
+import io
 import re
 import time
 import uuid
@@ -37,13 +38,14 @@ from mlx_audio.stt.utils import load_model
 from huggingface_hub import snapshot_download
 from numerals import convert_chinese_numerals
 import vision_chat
+from inference_cache import InferenceCache, funasr_chunk_ranges
+from performance_log import record_performance
 from hallucination import (
     has_repetition,
     is_known_hallucination,
     strip_trailing_hallucinations,
 )
 import uvicorn
-import tempfile
 import os
 import json
 import soundfile as sf
@@ -598,12 +600,44 @@ def run_vad(audio: np.ndarray) -> list[dict]:
     return timestamps
 
 
+def _process_funasr_preview(session: dict):
+    """Precompute only stable chunks using exactly the final-pass inputs.
+
+    A group is stable once its padded end has another 1s of recorded audio.
+    That prevents a later word from merging into a cached group. Finalization
+    still plans the complete recording and verifies each cache key independently.
+    """
+    if session["cancelled"].is_set():
+        return
+    samples = session["samples"]
+    if len(samples) - session["vad_processed_up_to"] < SAMPLE_RATE * 0.3:
+        return
+    audio = np.concatenate([samples, np.zeros(int(SAMPLE_RATE * 0.2), dtype=np.float32)])
+    timestamps = _final_pass_timestamps(audio)
+    segments = []
+    for start, end in funasr_chunk_ranges(len(audio), timestamps, SAMPLE_RATE):
+        if session["cancelled"].is_set():
+            return
+        if end > len(samples) - SAMPLE_RATE:
+            break
+        text = _transcribe_final_chunk(audio[start:end], session["inference_cache"])
+        segments.append({"start": start, "end": end, "text": text})
+    session["transcribed_segments"] = segments
+    session["full_text"] = join_group_texts([segment["text"] for segment in segments if segment["text"]])
+    session["last_transcribed_end"] = segments[-1]["end"] if segments else 0
+    session["vad_processed_up_to"] = len(samples)
+
+
 def process_vad_for_session(session: dict):
     """Check if VAD detected completed speech segments, queue them for transcription.
 
-    Uses incremental VAD: only scans audio from the last transcribed end
-    (with 1s overlap for boundary accuracy) instead of rescanning from the start.
+    FunASR uses the authoritative full-file planner for safe result reuse.
+    Whisper keeps its incremental preview scan with 1s of overlap.
     """
+    if stt_engine == "funasr":
+        return _process_funasr_preview(session)
+    if session["cancelled"].is_set():
+        return
     samples = session["samples"]
     processed_up_to = session["vad_processed_up_to"]
 
@@ -625,6 +659,8 @@ def process_vad_for_session(session: dict):
     already_transcribed_end = session["last_transcribed_end"]
 
     for ts in timestamps:
+        if session["cancelled"].is_set():
+            return
         # Convert back to absolute positions
         seg_start = ts["start"] + scan_start
         seg_end = ts["end"] + scan_start
@@ -661,7 +697,7 @@ def cleanup_stale_sessions():
     with sessions_lock:
         stale = [sid for sid, s in sessions.items() if now - s["last_active"] > SESSION_TIMEOUT]
         for sid in stale:
-            del sessions[sid]
+            _cancel_preview(sessions.pop(sid))
 
 
 RECORDINGS_DIR = os.path.expanduser("~/Library/Application Support/ZhiYin/recordings")
@@ -722,99 +758,76 @@ def reload_settings():
             "initial_prompt": initial_prompt, "engine": stt_engine}
 
 
-def _transcribe_file_sync(audio: np.ndarray) -> str:
-    """Run file transcription in executor (serialized with streaming inference).
+def _final_pass_timestamps(audio: np.ndarray, metrics: dict | None = None):
+    started = time.perf_counter()
+    timestamps = get_speech_timestamps(torch.from_numpy(audio).float(), vad_model,
+                                       sampling_rate=SAMPLE_RATE, threshold=0.5)
+    if metrics is not None:
+        metrics["vad_ms"] += (time.perf_counter() - started) * 1000
+    return timestamps
 
-    Uses VAD to split audio at silence gaps, then transcribes each group
-    independently. This prevents FunASR from emitting EOS at long silence gaps
-    and dropping subsequent speech segments.
 
-    Whisper handles silence internally (no_speech_threshold) and benefits from
-    longer context for punctuation, so it skips VAD splitting entirely.
+def _transcribe_final_chunk(audio: np.ndarray, cache: InferenceCache | None = None,
+                            metrics: dict | None = None, vad_confirmed: bool = True):
+    # Settings and waveform must match exactly. No preview text or previous-text
+    # prompt is ever substituted for the full-file pipeline's result.
+    def current_settings():
+        return (stt_engine, MODEL_REPO, id(asr_model), asr_language, initial_prompt,
+                output_traditional, convert_numerals, 25, True, vad_confirmed)
+
+    # Reuse is only equivalent for deterministic inference. The shipped FunASR
+    # config uses greedy decoding; future sampled models must opt out safely.
+    if getattr(getattr(asr_model, "config", None), "temperature", None) != 0.0:
+        cache = None
+    settings = current_settings()
+    key = cache.key(audio, settings) if cache is not None else None
+    if cache is not None and key in cache.entries:
+        if metrics is not None:
+            metrics["cache_hits"] += 1
+            metrics["reused_audio_ms"] += len(audio) / SAMPLE_RATE * 1000
+        return cache.entries[key]
+    started = time.perf_counter()
+    text = transcribe_segment(audio, context="", tokens_per_sec=25,
+                              skip_prefilter=True, vad_confirmed=vad_confirmed)
+    if metrics is not None:
+        metrics["inference_ms"] += (time.perf_counter() - started) * 1000
+        metrics["inference_chunks"] += 1
+        metrics["inferred_audio_ms"] += len(audio) / SAMPLE_RATE * 1000
+    if cache is not None and settings == current_settings():
+        cache.put(key, text)
+    return text
+
+
+def _transcribe_file_sync(audio: np.ndarray, cache: InferenceCache | None = None,
+                          metrics: dict | None = None) -> str:
+    """The full-file pipeline, with exact-input session cache reuse for FunASR.
+
+    VAD, grouping, padding, 30s splitting, prompts, token budgets and postprocessing
+    are identical to the uncached path. Unmatched chunks always run inference.
+    Whisper continues to use the complete recording without preview reuse.
     """
-    # Pad with 0.2s silence so the model can recognize words at the very end
     audio = np.concatenate([audio, np.zeros(int(SAMPLE_RATE * 0.2), dtype=np.float32)])
-
-    # Whisper handles silence gaps internally — skip VAD splitting to preserve
-    # context length, which is needed for reliable punctuation output.
-    # But still check VAD first to reject silence/noise (Whisper hallucinates on empty audio).
+    speech_ts = _final_pass_timestamps(audio, metrics)
     if stt_engine == "whisper":
-        wav_tensor = torch.from_numpy(audio).float()
-        speech_ts = get_speech_timestamps(wav_tensor, vad_model, sampling_rate=SAMPLE_RATE, threshold=0.5)
         if not speech_ts:
             return ""
-        text = transcribe_segment(audio, tokens_per_sec=25, skip_prefilter=True, vad_confirmed=True)
+        text = _transcribe_final_chunk(audio, metrics=metrics)
         if text and output_traditional:
             text = convert_to_traditional(text)
         return text
-
-    # FunASR: Use VAD to split at silence gaps (FunASR EOS triggers at ~1.5s silence)
-    SILENCE_GAP_SEC = 1.0
-    MAX_CHUNK_SEC = 30
-    MAX_CHUNK_SAMPLES = int(SAMPLE_RATE * MAX_CHUNK_SEC)
-
-    wav_tensor = torch.from_numpy(audio).float()
-    speech_ts = get_speech_timestamps(wav_tensor, vad_model, sampling_rate=SAMPLE_RATE, threshold=0.5)
 
     if not speech_ts:
-        # No speech detected, try transcribing the whole thing anyway
-        text = transcribe_segment(audio, tokens_per_sec=25, skip_prefilter=True)
+        text = _transcribe_final_chunk(audio, metrics=metrics, vad_confirmed=False)
         if text and output_traditional:
             text = convert_to_traditional(text)
         return text
 
-    # Group speech segments: split at silence gaps > SILENCE_GAP_SEC
-    groups = []
-    current_group_start = speech_ts[0]["start"]
-    current_group_end = speech_ts[0]["end"]
-
-    for i in range(1, len(speech_ts)):
-        gap = (speech_ts[i]["start"] - current_group_end) / SAMPLE_RATE
-        if gap > SILENCE_GAP_SEC:
-            groups.append((current_group_start, current_group_end))
-            current_group_start = speech_ts[i]["start"]
-        current_group_end = speech_ts[i]["end"]
-    groups.append((current_group_start, current_group_end))
-
-    # Transcribe each group with padding.
-    #
-    # NOTE: we intentionally pass context="" (empty initial_prompt) instead of
-    # stitching together previously-transcribed texts. FunASR's initial_prompt
-    # parameter is designed for vocabulary biasing, NOT conversational context.
-    # When previous text is fed in, FunASR produces truncated output — for
-    # example, a 5.5s chunk containing a full clause will be reduced to just
-    # the last word of the prompt. Empty context produces complete transcripts.
-    # See .planning/notes/funasr-context-prompt-bug.md for evidence and
-    # regression test case.
-    PAD_SAMPLES = int(SAMPLE_RATE * 0.3)  # 300ms padding around each group
     texts = []
-    for start, end in groups:
-        pad_start = max(0, start - PAD_SAMPLES)
-        pad_end = min(len(audio), end + PAD_SAMPLES)
-        chunk = audio[pad_start:pad_end]
-
-        if len(chunk) < 1600:
-            continue
-
-        # If chunk exceeds max, split by size (rare for VAD-grouped segments)
-        if len(chunk) > MAX_CHUNK_SAMPLES:
-            for j in range(0, len(chunk), MAX_CHUNK_SAMPLES):
-                sub = chunk[j:j + MAX_CHUNK_SAMPLES]
-                if len(sub) < 1600:
-                    continue
-                t = transcribe_segment(sub, context="", tokens_per_sec=25, skip_prefilter=True, vad_confirmed=True)
-                if t:
-                    texts.append(t)
-        else:
-            t = transcribe_segment(chunk, context="", tokens_per_sec=25, skip_prefilter=True, vad_confirmed=True)
-            if t:
-                texts.append(t)
-
-    # Smart join: insert '，' at group boundaries where neither side has punct.
-    # Avoids smashing adjacent groups together (e.g. "我加了显示" + "加了标点符号"
-    # → "我加了显示加了标点符号"). See join_group_texts docstring for rationale.
+    for start, end in funasr_chunk_ranges(len(audio), speech_ts, SAMPLE_RATE):
+        text = _transcribe_final_chunk(audio[start:end], cache, metrics)
+        if text:
+            texts.append(text)
     text = join_group_texts(texts)
-
     if text and convert_numerals:
         text = convert_chinese_numerals(text)
     if text and output_traditional:
@@ -822,46 +835,75 @@ def _transcribe_file_sync(audio: np.ndarray) -> str:
     return text
 
 
+def _transcribe_measured(audio, cache, metrics, queued_at):
+    started = time.perf_counter()
+    metrics["queue_ms"] = (started - queued_at) * 1000
+    try:
+        return _transcribe_file_sync(audio, cache, metrics)
+    finally:
+        metrics["processing_ms"] = (time.perf_counter() - started) * 1000
+
+
+def _cancel_preview(session: dict):
+    session["cancelled"].set()
+    future = session.get("_work_future")
+    if future is not None:
+        future.cancel()  # Running MLX inference finishes safely; queued work is skipped.
+
+
+def _retire_session(session_id: str | None):
+    with sessions_lock:
+        session = sessions.pop(session_id, None)
+        if session is not None:
+            _cancel_preview(session)
+        return session
+
+
 @app.post("/transcribe")
-async def transcribe_file(file: UploadFile = File(...)):
-    """Legacy: upload full WAV file, get transcription."""
-    # Check that the active engine is ready
+async def transcribe_file(request: Request, file: UploadFile = File(...)):
+    """Full WAV remains authoritative; an optional session supplies exact cache hits."""
     if stt_engine == "whisper":
         if mlx_whisper is None:
             return JSONResponse(status_code=503, content={"error": "Whisper not installed"})
-    else:
-        if asr_model is None:
-            return JSONResponse(status_code=503, content={"error": "Model not loaded"})
+    elif asr_model is None:
+        return JSONResponse(status_code=503, content={"error": "Model not loaded"})
 
-    suffix = os.path.splitext(file.filename or "audio.wav")[1] or ".wav"
-    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-        tmp.write(await file.read())
-        tmp_path = tmp.name
+    started = time.perf_counter()
+    trace_id = request.headers.get("X-ZhiYin-Request-ID", "")
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,64}", trace_id):
+        trace_id = uuid.uuid4().hex
+    previous = _retire_session(request.headers.get("X-ZhiYin-Session-ID"))
+    cache = previous["inference_cache"] if previous is not None else None
+    metrics = {"queue_ms": 0.0, "vad_ms": 0.0, "inference_ms": 0.0,
+               "processing_ms": 0.0, "cache_hits": 0, "inference_chunks": 0,
+               "reused_audio_ms": 0.0, "inferred_audio_ms": 0.0}
+    outcome = "error"
     try:
-        audio, sr = sf.read(tmp_path, dtype="float32")
+        raw = await file.read()
+        audio, sr = sf.read(io.BytesIO(raw), dtype="float32")
         if audio.ndim > 1:
             audio = audio.mean(axis=1)
-        # Resample to 16kHz if needed (model expects 16kHz)
         if sr != SAMPLE_RATE:
-            import numpy as np
-            duration = len(audio) / sr
-            target_len = int(duration * SAMPLE_RATE)
+            target_len = int(len(audio) / sr * SAMPLE_RATE)
             indices = np.linspace(0, len(audio) - 1, target_len).astype(np.int64)
             audio = audio[indices]
-            print(f"Resampled audio: {sr}Hz -> {SAMPLE_RATE}Hz ({duration:.1f}s)")
+        metrics["audio_ms"] = len(audio) / SAMPLE_RATE * 1000
+        metrics["decode_ms"] = (time.perf_counter() - started) * 1000
+        queued_at = time.perf_counter()
         if len(audio) < 200:
-            return {"text": "", "time": 0.0}
-        t0 = time.time()
-
-        # Run inference in executor — serialized with streaming to avoid
-        # concurrent MLX model access (which causes crashes)
-        loop = asyncio.get_event_loop()
-        text = await loop.run_in_executor(_get_executor(), _transcribe_file_sync, audio)
-
-        elapsed = time.time() - t0
-        return {"text": text, "time": round(elapsed, 3)}
+            text = ""
+        else:
+            loop = asyncio.get_running_loop()
+            text = await loop.run_in_executor(_get_executor(), _transcribe_measured,
+                                               audio, cache, metrics, queued_at)
+        outcome = "ok" if text else "empty"
+        return {"text": text, "time": round(time.perf_counter() - queued_at, 3),
+                "request_id": trace_id,
+                "timings": {k: round(v, 3) for k, v in metrics.items()}}
     finally:
-        os.unlink(tmp_path)
+        record_performance({"request_id": trace_id, "event": "transcribe", "engine": stt_engine,
+                            "outcome": outcome, "total_ms": round((time.perf_counter() - started) * 1000, 3),
+                            **{k: round(v, 3) for k, v in metrics.items()}})
 
 
 @app.post("/stream/start")
@@ -878,6 +920,8 @@ async def stream_start():
             "last_transcribed_end": 0,
             "transcribed_segments": [],
             "full_text": "",
+            "cancelled": threading.Event(),
+            "inference_cache": InferenceCache(),
             "version": 0,  # increments when new text is available
         }
     return {"session_id": session_id}
@@ -902,13 +946,13 @@ async def stream_chunk(session_id: str, request: Request):
     chunk = np.frombuffer(raw, dtype=np.float32)
 
     with sessions_lock:
+        if session["cancelled"].is_set():
+            return JSONResponse(status_code=409, content={"error": "Session closed"})
         session["samples"] = np.concatenate([session["samples"], chunk])
         session["last_active"] = time.time()
-
-    # Fire-and-forget: submit VAD work if not already running for this session
-    if not session.get("_processing"):
-        session["_processing"] = True
-        _get_executor().submit(_process_and_update, session)
+        if not session.get("_processing"):
+            session["_processing"] = True
+            session["_work_future"] = _get_executor().submit(_process_and_update, session)
 
     return {
         "ok": True,
@@ -964,8 +1008,7 @@ async def stream_finalize(session_id: str, mode: str = "full"):
         if asr_model is None:
             return JSONResponse(status_code=503, content={"error": "Model not loaded"})
 
-    with sessions_lock:
-        session = sessions.pop(session_id, None)
+    session = _retire_session(session_id)
     if session is None:
         return JSONResponse(status_code=404, content={"error": "Session not found"})
 
@@ -1087,7 +1130,7 @@ def _finalize_full(session: dict, samples: np.ndarray) -> dict:
     if duration_sec < 0.3 or rms < 0.005:
         full_text = session.get("full_text", "")
     else:
-        full_text = _transcribe_file_sync(samples)
+        full_text = _transcribe_file_sync(samples, session["inference_cache"])
         # Fall back to streaming text if the file-sync path returned nothing
         # (e.g., VAD found no speech but streaming did).
         if not full_text:
@@ -1103,8 +1146,7 @@ def _finalize_full(session: dict, samples: np.ndarray) -> dict:
 
 @app.delete("/stream/{session_id}")
 async def stream_cancel(session_id: str):
-    with sessions_lock:
-        sessions.pop(session_id, None)
+    _retire_session(session_id)
     return {"ok": True}
 
 
