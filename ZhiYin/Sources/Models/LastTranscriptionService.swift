@@ -36,7 +36,7 @@ enum LastTranscriptionService {
     /// text to the clipboard. Updates the existing record's `text` rather than
     /// creating a new history entry.
     /// - Returns: the new text on success, nil on failure.
-    static func retryLast(using transcriber: SenseVoiceTranscriber) async -> String? {
+    static func retryLast() async -> String? {
         guard let record = latest(),
               let audioURL = record.audioURL,
               FileManager.default.fileExists(atPath: audioURL.path) else {
@@ -44,7 +44,7 @@ enum LastTranscriptionService {
         }
 
         do {
-            let newText = try await transcriber.transcribe(audioURL: audioURL)
+            let newText = try await SpeechEngines.shared.replay(audioURL)
             let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return nil }
 

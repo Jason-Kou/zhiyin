@@ -51,6 +51,12 @@ cd zhiyin
 
 **系统要求**：macOS 14.0+、Apple Silicon (M1/M2/M3/M4)、Python 3.10+
 
+## 切换识别引擎
+
+macOS 26 及以上版本可在菜单栏的 **Speech Engine** 中切换 Apple Dictation 和上次使用的 MLX 模型（默认 FunASR）。录音中切换，下一段生效。在 **Settings → General → Recognition** 里可以选择苹果听写语言（默认中国大陆普通话），也可以下载缺少的语言包。苹果每次使用一种语言，原有的 MLX 自动检测设置单独保留。
+
+历史记录和菜单中的重新识别都会使用当前引擎，成功后会替换原文。选苹果听写启动时不会加载 Python 服务，切回 MLX 后服务会保留至退出。独立命令行工具 zhiyin-stt 仍需要该服务。源码构建需要 Xcode 26 或更高版本。
+
 ## 使用方法
 
 1. 启动知音 — 菜单栏出现麦克风图标

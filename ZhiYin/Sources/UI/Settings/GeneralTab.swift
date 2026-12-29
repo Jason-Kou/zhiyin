@@ -36,7 +36,7 @@ struct GeneralTab: View {
     @AppStorage("outputTraditionalChinese") private var outputTraditionalChinese = false
     @AppStorage("convertChineseNumerals") private var convertChineseNumerals = false
     @AppStorage("recognitionLanguage") private var recognitionLanguage = "auto"
-    @AppStorage("sttEngine") private var sttEngine = "funasr"
+    @ObservedObject private var engines = SpeechEngines.shared
     @State private var audioDevices: [AudioInputDevice] = []
     @StateObject private var modelManager = ModelManager.shared
     @State private var showDownloadAlert = false
@@ -67,85 +67,90 @@ struct GeneralTab: View {
             SettingsSection("Recognition") {
                 SettingRow("STT Engine") {
                     HStack(spacing: 6) {
-                        Picker("", selection: $sttEngine) {
-                            Text("FunASR").tag("funasr")
-                            Text("Whisper Q4").tag("whisper")
+                        Picker("Speech engine", selection: Binding(
+                            get: { engines.selected },
+                            set: { engine in
+                                if let model = modelManager.models.first(where: { $0.engine == engine.rawValue }),
+                                   !model.cached {
+                                    pendingEngine = engine.rawValue
+                                    showDownloadAlert = true
+                                } else {
+                                    engines.select(engine)
+                                }
+                            }
+                        )) {
+                            ForEach(SpeechEngine.allCases, id: \.self) { engine in
+                                if engine != .apple || SpeechEngine.supportsApple {
+                                    Text(engine.name).tag(engine)
+                                        .disabled(engine == .whisper && engine != engines.localEngine && !engines.serverReady)
+                                }
+                            }
                         }
                         .labelsHidden()
                         .frame(width: 180)
-                        .onChange(of: sttEngine) { oldValue, newValue in
-                            if let model = modelManager.models.first(where: { $0.engine == newValue }),
-                               !model.cached {
-                                sttEngine = oldValue
-                                pendingEngine = newValue
-                                showDownloadAlert = true
-                                return
+                        if engines.selected != .apple {
+                            Button(action: {
+                                let modelDir: String
+                                switch engines.selected.rawValue {
+                                case "whisper":
+                                    modelDir = "models--mlx-community--whisper-large-v3-turbo-q4"
+                                default:
+                                    modelDir = "models--mlx-community--Fun-ASR-MLT-Nano-2512-8bit"
+                                }
+                                let path = NSString(string: "~/.cache/huggingface/hub/\(modelDir)").expandingTildeInPath
+                                NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: path)
+                            }) {
+                                Image(systemName: "folder")
                             }
+                            .buttonStyle(.borderless)
+                            .help("Open model folder in Finder")
+                        }
+                    }
+                }
+
+                if engines.busy {
+                    Text("Changes apply to the next recording.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if engines.selected == .apple {
+                    appleLanguages
+                } else {
+                    // Model status rows
+                    if !modelManager.models.isEmpty {
+                        ForEach(modelManager.models) { model in
+                            ModelStatusRow(
+                                model: model,
+                                isActive: model.engine == engines.selected.rawValue,
+                                onDownload: {
+                                    Task { await modelManager.downloadModel(model.engine) }
+                                },
+                                onDelete: {
+                                    Task { await modelManager.deleteModel(model.engine) }
+                                }
+                            )
+                        }
+                    }
+
+                    Divider()
+
+                    SettingRow("Language") {
+                        Picker("", selection: $recognitionLanguage) {
+                            ForEach(LanguageSettings.languages(for: engines.selected.rawValue)) { lang in
+                                Text("\(lang.flag) \(lang.label)").tag(lang.code)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 200)
+                        .onChange(of: recognitionLanguage) {
                             LanguageSettings.shared.notifyServer()
                         }
-
-                        Button(action: {
-                            let modelDir: String
-                            switch sttEngine {
-                            case "whisper":
-                                modelDir = "models--mlx-community--whisper-large-v3-turbo-q4"
-                            default:
-                                modelDir = "models--mlx-community--Fun-ASR-MLT-Nano-2512-8bit"
-                            }
-                            let path = NSString(string: "~/.cache/huggingface/hub/\(modelDir)").expandingTildeInPath
-                            NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: path)
-                        }) {
-                            Image(systemName: "folder")
-                        }
-                        .buttonStyle(.borderless)
-                        .help("Open model folder in Finder")
                     }
+                    Text("Select your primary language for better accuracy. Other languages are still recognized. Use Auto-detect if unsure.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-
-                // Model status rows
-                if !modelManager.models.isEmpty {
-                    ForEach(modelManager.models) { model in
-                        ModelStatusRow(
-                            model: model,
-                            isActive: model.engine == sttEngine,
-                            onDownload: {
-                                Task { await modelManager.downloadModel(model.engine) }
-                            },
-                            onDelete: {
-                                Task { await modelManager.deleteModel(model.engine) }
-                            }
-                        )
-                    }
-                }
-
-                Text("FunASR: fast, auto-punctuation. MLT: 31 languages but may translate. Whisper Q4: most reliable.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                Divider()
-
-                SettingRow("Language") {
-                    Picker("", selection: $recognitionLanguage) {
-                        ForEach(LanguageSettings.languages(for: sttEngine)) { lang in
-                            Text("\(lang.flag) \(lang.label)").tag(lang.code)
-                        }
-                    }
-                    .labelsHidden()
-                    .frame(width: 200)
-                    .onChange(of: recognitionLanguage) {
-                        LanguageSettings.shared.notifyServer()
-                    }
-                    .onChange(of: sttEngine) {
-                        // Reset to auto if current language isn't supported by new engine
-                        let supported = LanguageSettings.languages(for: sttEngine).map(\.code)
-                        if !supported.contains(recognitionLanguage) {
-                            recognitionLanguage = "auto"
-                        }
-                    }
-                }
-                Text("Select your primary language for better accuracy. Other languages are still recognized. Use Auto-detect if unsure.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
 
                 Divider()
 
@@ -155,27 +160,33 @@ struct GeneralTab: View {
                         .controlSize(.mini)
                         .labelsHidden()
                         .onChange(of: outputTraditionalChinese) {
-                            LanguageSettings.shared.notifyServer()
+                            if engines.serverReady { LanguageSettings.shared.notifyServer() }
                         }
                 }
                 Text("Output traditional characters for Chinese transcription.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                Divider()
+                if engines.selected != .apple {
+                    Divider()
 
-                SettingRow("Arabic numerals") {
-                    Toggle("", isOn: $convertChineseNumerals)
-                        .toggleStyle(.switch)
-                        .controlSize(.mini)
-                        .labelsHidden()
-                        .onChange(of: convertChineseNumerals) {
-                            LanguageSettings.shared.notifyServer()
-                        }
+                    SettingRow("Arabic numerals") {
+                        Toggle("", isOn: $convertChineseNumerals)
+                            .toggleStyle(.switch)
+                            .controlSize(.mini)
+                            .labelsHidden()
+                            .onChange(of: convertChineseNumerals) {
+                                LanguageSettings.shared.notifyServer()
+                            }
+                    }
+                    Text("Write spoken decimals as digits — \"三点五\" becomes \"3.5\". Numerals inside ordinary words are left alone.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Apple Dictation formats numbers automatically.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                Text("Write spoken decimals as digits — \"三点五\" becomes \"3.5\". Numerals inside ordinary words are left alone.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
 
             SettingsSection("Microphone") {
@@ -207,12 +218,13 @@ struct GeneralTab: View {
             }
         }
         .onAppear {
-            Task { await modelManager.fetchModels() }
+            if engines.serverReady { Task { await modelManager.fetchModels() } }
             modelManager.onDownloadComplete = { [self] engine in
                 if engine == pendingEngine {
-                    sttEngine = engine
                     pendingEngine = ""
-                    LanguageSettings.shared.notifyServer()
+                    if engines.selected != .apple, let downloaded = SpeechEngine(rawValue: engine) {
+                        engines.select(downloaded)
+                    }
                 }
             }
         }
@@ -222,10 +234,41 @@ struct GeneralTab: View {
                     await modelManager.downloadModel(pendingEngine)
                 }
             }
-            Button("Cancel", role: .cancel) {}
+            Button("Cancel", role: .cancel) { pendingEngine = "" }
         } message: {
             let size = modelManager.models.first(where: { $0.engine == pendingEngine })?.sizeMB ?? 0
             Text("The model needs to be downloaded first (~\(size) MB). Download now?")
+        }
+    }
+    @ViewBuilder private var appleLanguages: some View {
+        Divider()
+        SettingRow("Dictation Language") {
+            Picker("Dictation language", selection: Binding(
+                get: { engines.localeID }, set: { engines.selectLocale($0) }
+            )) {
+                if !engines.locales.contains(engines.localeID) {
+                    Text(engines.languageName(engines.localeID)).tag(engines.localeID)
+                }
+                ForEach(engines.locales, id: \.self) { id in
+                    Text(engines.languageName(id) + (engines.installed.contains(id) ? "" : " ↓")).tag(id)
+                }
+            }
+            .labelsHidden()
+            .frame(width: 220)
+        }
+        HStack {
+            if engines.preparing {
+                ProgressView().controlSize(.small)
+            } else if !engines.appleReady && !engines.busy {
+                if engines.locales.contains(engines.localeID) {
+                    Button("Download Language") { engines.prepareApple(download: true) }
+                } else {
+                    Button("Check Again") { engines.prepareApple() }
+                }
+            }
+            Text(engines.appleReady ? "On-device dictation · One language at a time" : engines.appleStatus)
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 }

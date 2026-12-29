@@ -3,7 +3,7 @@ import SwiftData
 import AudioToolbox
 
 // Strong reference to keep delegate alive (NSApplication.delegate is weak)
-private let appDelegate = AppDelegate()
+@MainActor private let appDelegate = AppDelegate()
 
 @main
 enum ZhiYinApp {
@@ -64,6 +64,7 @@ enum StopReason: CustomStringConvertible {
     }
 }
 
+@MainActor
 class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem?
     var hotkeyManager: HotkeyManager?
@@ -75,7 +76,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
     var enhanceHotkeyMonitor: Any?
 
     private var recordingState: RecordingState = .idle {
-        didSet { armFinalizeWatchdog() }
+        didSet {
+            armFinalizeWatchdog()
+            switch recordingState {
+            case .recording:
+                recordingID = UUID()
+                engines.setBusy(true)
+            case .idle:
+                dictation = nil
+                engines.setBusy(false)
+            default: break
+            }
+        }
     }
 
     /// `.finalizing` has no guaranteed exit. The work runs in a detached Task, and
@@ -100,7 +112,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
     /// this did.
     private static let stuckThreshold: TimeInterval = 6
 
-    private var isServerReady = false
+    private let engines = SpeechEngines.shared
+    private var dictation: DictationSession?
+    private var serverStarted = false
+    private let engineItem = NSMenuItem(title: "Speech Engine", action: nil, keyEquivalent: "")
+    private var recordingID = UUID()
     private var recordingStartTime: Date?
 
     // MARK: - AI Reply State
@@ -167,11 +183,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             TextInjector.requestAccessibilityPermission()
         }
 
-        // Start Python STT server
-        startPythonServer()
-
-        // Poll for server readiness
-        waitForServer()
+        engines.onChange = { [weak self] in self?.activateEngine() }
+        engines.onApplePrepared = { [weak self] in self?.showEngineStatus() }
+        activateEngine()
 
         // Setup global hotkey (default: Right Control, customizable in Settings)
         hotkeyManager = HotkeyManager(
@@ -196,16 +210,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             forName: UserDefaults.didChangeNotification,
             object: nil, queue: .main
         ) { [weak self] _ in
-            guard let self = self, let manager = self.hotkeyManager else { return }
-            let saved = UserDefaults.standard.string(forKey: "selectedHotkey") ?? HotkeyOption.rightControl.rawValue
-            let newOption = HotkeyOption(rawValue: saved) ?? .rightControl
-            if manager.selectedHotkey != newOption {
-                manager.selectedHotkey = newOption
-            }
-            let savedAI = UserDefaults.standard.string(forKey: "selectedAIHotkey") ?? HotkeyOption.none.rawValue
-            let newAIOption = HotkeyOption(rawValue: savedAI) ?? .none
-            if manager.selectedAIHotkey != newAIOption {
-                manager.selectedAIHotkey = newAIOption
+            MainActor.assumeIsolated {
+                guard let self = self, let manager = self.hotkeyManager else { return }
+                let saved = UserDefaults.standard.string(forKey: "selectedHotkey") ?? HotkeyOption.rightControl.rawValue
+                let newOption = HotkeyOption(rawValue: saved) ?? .rightControl
+                if manager.selectedHotkey != newOption {
+                    manager.selectedHotkey = newOption
+                }
+                let savedAI = UserDefaults.standard.string(forKey: "selectedAIHotkey") ?? HotkeyOption.none.rawValue
+                let newAIOption = HotkeyOption(rawValue: savedAI) ?? .none
+                if manager.selectedAIHotkey != newAIOption {
+                    manager.selectedAIHotkey = newAIOption
+                }
             }
         }
 
@@ -222,8 +238,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             forName: .zhiyinUpdateFound,
             object: nil, queue: .main
         ) { [weak self] _ in
-            self?.addUpdateMenuItem()           // idempotent — safe to call repeatedly
-            self?.showUpdateAlertIfNeeded()     // also show alert if not yet dismissed for this version
+            MainActor.assumeIsolated {
+                self?.addUpdateMenuItem()           // idempotent — safe to call repeatedly
+                self?.showUpdateAlertIfNeeded()     // also show alert if not yet dismissed for this version
+            }
         }
 
         // Check for updates (non-blocking). check() self-retries internally.
@@ -305,6 +323,41 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         }
     }
 
+    private func activateEngine() {
+        engines.prepareApple()
+        if engines.selected == .apple {
+            restartMenuItem?.isHidden = true
+            showEngineStatus()
+        } else if !serverStarted {
+            serverStarted = true
+            startPythonServer()
+            waitForServer()
+        } else {
+            restartMenuItem?.isHidden = engines.serverReady
+            showEngineStatus()
+        }
+    }
+
+    private func showEngineStatus() {
+        guard case .idle = recordingState else { return }
+        let needsLanguage = engines.selected == .apple && !engines.preparing && !engines.appleReady
+        updateStatus(engines.status, icon: engines.ready ? "mic.fill" : (needsLanguage ? "arrow.down.circle" : "hourglass"))
+    }
+
+    private func canStartRecording() -> Bool {
+        guard engines.ready && !engines.busy else {
+            RecordingOverlayController.shared.showToast(
+                message: engines.busy ? "Transcription in progress" : engines.status, isError: true)
+            return false
+        }
+        return true
+    }
+
+    private func updateServerStatus(_ text: String, icon: String) {
+        guard engines.selected != .apple, case .idle = recordingState else { return }
+        updateStatus(text, icon: icon)
+    }
+
     // MARK: - Server Health Polling
 
     private func waitForServer() {
@@ -316,8 +369,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             while attempts < maxAttempts {
                 if let transcriber = transcriber, await transcriber.isServerReady() {
                     await MainActor.run {
-                        self.isServerReady = true
-                        self.updateStatus("Ready", icon: "mic.fill")
+                        self.engines.serverReady = true
+                        self.updateServerStatus("Ready", icon: "mic.fill")
+                        Task { await ModelManager.shared.fetchModels() }
                         self.restartMenuItem?.isHidden = true
                         print("STT server ready")
                     }
@@ -327,6 +381,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
                 attempts += 1
             }
             await MainActor.run {
+                guard self.engines.selected != .apple else { return }
                 self.updateStatus("Server timeout", icon: "exclamationmark.triangle")
                 self.restartMenuItem?.isHidden = false
                 print("STT server failed to become ready after \(maxAttempts)s")
@@ -345,17 +400,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
     private func flashStatus(_ text: String, icon: String, duration: TimeInterval = 2.0) {
         updateStatus(text, icon: icon)
         DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self] in
-            self?.updateStatus("Ready", icon: "mic.fill")
+            self?.showEngineStatus()
         }
     }
 
     // MARK: - Python Server Management
 
-    private static let zhiyinHome = NSString(string: "~/.zhiyin").expandingTildeInPath
-    private static let venvPath = "\(zhiyinHome)/venv"
+    nonisolated private static let zhiyinHome = NSString(string: "~/.zhiyin").expandingTildeInPath
+    nonisolated private static let venvPath = "\(zhiyinHome)/venv"
     // Keep in sync with scripts/install.sh. silero-vad and opencc are imported directly
     // by stt_server.py and are not pulled in transitively by anything else here.
-    private static let pipDeps = "fastapi uvicorn soundfile numpy mlx-audio==0.2.10 huggingface-hub opencc-python-reimplemented silero-vad torchvision mlx-whisper==0.4.3"
+    nonisolated private static let pipDeps = "fastapi uvicorn soundfile numpy mlx-audio==0.2.10 huggingface-hub opencc-python-reimplemented silero-vad torchvision mlx-whisper==0.4.3"
 
     /// Bundled Python runtime inside the .app bundle (for release builds)
     private static var bundledPython: String? {
@@ -402,10 +457,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             updateStatus("Setting up Python env...", icon: "arrow.down.circle")
             setupVenv(script: script) { [weak self] success in
                 if success {
-                    self?.launchServer(script: script)
+                    DispatchQueue.main.async { self?.launchServer(script: script) }
                 } else {
                     DispatchQueue.main.async {
-                        self?.updateStatus("Setup failed", icon: "exclamationmark.triangle")
+                        self?.updateServerStatus("Setup failed", icon: "exclamationmark.triangle")
                     }
                 }
             }
@@ -414,7 +469,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         }
     }
 
-    private func setupVenv(script: String, completion: @escaping (Bool) -> Void) {
+    private func setupVenv(script: String, completion: @escaping @Sendable (Bool) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
             let fm = FileManager.default
             let home = Self.zhiyinHome
@@ -452,7 +507,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
 
             // Install dependencies
             DispatchQueue.main.async { [weak self] in
-                self?.updateStatus("Installing dependencies...", icon: "arrow.down.circle")
+                self?.updateServerStatus("Installing dependencies...", icon: "arrow.down.circle")
             }
 
             let pip = Process()
@@ -489,7 +544,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
     /// The mlx-audio 0.2.10 wheel ships without stt/models/funasr, so a freshly created
     /// venv cannot import the STT engine. Restore it from python/vendor/funasr/, the same
     /// copy scripts/install.sh and scripts/make-dmg.sh use.
-    private static func patchFunasrModule(script: String) {
+    nonisolated private static func patchFunasrModule(script: String) {
         let fm = FileManager.default
         let vendor = (script as NSString).deletingLastPathComponent + "/vendor/funasr"
         guard fm.fileExists(atPath: vendor) else {
@@ -528,7 +583,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
 
     private func launchServer(script: String) {
         DispatchQueue.main.async { [weak self] in
-            self?.updateStatus("Starting server...", icon: "hourglass")
+            self?.updateServerStatus("Starting server...", icon: "hourglass")
         }
 
         let process = Process()
@@ -574,12 +629,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         } catch {
             print("Failed to start Python server: \(error)")
             DispatchQueue.main.async { [weak self] in
-                self?.updateStatus("Server launch failed", icon: "exclamationmark.triangle")
+                self?.updateServerStatus("Server launch failed", icon: "exclamationmark.triangle")
             }
         }
     }
 
-    private func parseServerOutput(_ output: String) {
+    nonisolated private func parseServerOutput(_ output: String) {
         // Parse huggingface-hub download progress: "Downloading model.safetensors:  45%|..."
         // or custom progress lines from stt_server.py
         if output.contains("Downloading") {
@@ -587,21 +642,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             if let range = output.range(of: #"(\d+)%"#, options: .regularExpression) {
                 let pct = output[range].dropLast() // remove %
                 DispatchQueue.main.async { [weak self] in
-                    self?.updateStatus("Downloading model... \(pct)%", icon: "arrow.down.circle")
+                    self?.updateServerStatus("Downloading model... \(pct)%", icon: "arrow.down.circle")
                 }
             } else {
                 DispatchQueue.main.async { [weak self] in
-                    self?.updateStatus("Downloading model...", icon: "arrow.down.circle")
+                    self?.updateServerStatus("Downloading model...", icon: "arrow.down.circle")
                 }
             }
         } else if output.contains("Loading model") || output.contains("loading model") {
             DispatchQueue.main.async { [weak self] in
-                self?.updateStatus("Loading model...", icon: "hourglass")
+                self?.updateServerStatus("Loading model...", icon: "hourglass")
             }
         } else if output.contains("model ready") || output.contains("Model ready") {
             DispatchQueue.main.async { [weak self] in
-                self?.isServerReady = true
-                self?.updateStatus("Ready", icon: "mic.fill")
+                self?.engines.serverReady = true
+                self?.updateServerStatus("Ready", icon: "mic.fill")
             }
         }
     }
@@ -633,7 +688,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
 
     @objc private func restartServer() {
         stopPythonServer()
-        isServerReady = false
+        engines.serverReady = false
         startPythonServer()
         waitForServer()
     }
@@ -653,6 +708,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         statusMenuItem = NSMenuItem(title: "ZhiYin — Starting...", action: nil, keyEquivalent: "")
         statusMenuItem?.image = NSImage(systemSymbolName: "mic.fill", accessibilityDescription: nil)
         menu.addItem(statusMenuItem!)
+        if SpeechEngine.supportsApple {
+            engineItem.image = NSImage(systemSymbolName: "waveform", accessibilityDescription: nil)
+            menu.addItem(engineItem)
+        }
 
         menu.addItem(NSMenuItem.separator())
 
@@ -733,11 +792,34 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
 
     // MARK: - NSMenuDelegate
 
+    @objc private func chooseEngine(_ sender: NSMenuItem) {
+        guard let engine = sender.representedObject as? SpeechEngine else { return }
+        engines.select(engine)
+    }
+
     func menuWillOpen(_ menu: NSMenu) {
+        if SpeechEngine.supportsApple {
+            let choices = NSMenu()
+            for engine in [engines.localEngine, .apple] {
+                let item = NSMenuItem(title: engine.name, action: #selector(chooseEngine), keyEquivalent: "")
+                item.target = self
+                item.representedObject = engine
+                item.state = engine == engines.selected ? .on : .off
+                choices.addItem(item)
+            }
+            if engines.busy {
+                choices.addItem(.separator())
+                choices.addItem(withTitle: "Applies to the next recording", action: nil, keyEquivalent: "")
+            }
+            engineItem.title = "Speech Engine · \(engines.selected.name)"
+            engineItem.submenu = choices
+        }
+        recordMenuItem?.title = isRecording ? "Stop Recording" : "Start Recording"
+        recordMenuItem?.isEnabled = (isRecording && !isAIReplyMode) || (engines.ready && !engines.busy)
         // Refresh enablement for "last transcription" actions each time the
         // menu opens — the underlying history is stored externally.
         copyLastMenuItem?.isEnabled = LastTranscriptionService.hasAny
-        retryLastMenuItem?.isEnabled = LastTranscriptionService.canRetry && isServerReady
+        retryLastMenuItem?.isEnabled = LastTranscriptionService.canRetry && engines.ready && !engines.busy
     }
 
     // MARK: - Last Transcription Actions
@@ -753,13 +835,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
 
     @MainActor
     @objc func retryLastTranscription() {
-        guard let transcriber = transcriber else {
-            RecordingOverlayController.shared.showToast(message: "STT server not ready", isError: true)
-            return
-        }
+        guard canStartRecording() else { return }
         RecordingOverlayController.shared.showToast(message: "Retrying...", isError: false, duration: 30)
         Task { @MainActor in
-            if let newText = await LastTranscriptionService.retryLast(using: transcriber) {
+            if let newText = await LastTranscriptionService.retryLast() {
                 let preview = newText.count > 40 ? String(newText.prefix(37)) + "..." : newText
                 RecordingOverlayController.shared.showToast(message: "Retried: \(preview)", isError: false)
             } else {
@@ -812,9 +891,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
 
         RecordingOverlayController.shared.dismiss()
         flashStatus(status, icon: icon)
+        recordingID = UUID()
+        cancelRecognition()
         recordingState = .idle
-
-        Task { await transcriber?.cancelSession() }
     }
 
     /// True when this press was consumed as an escape from a stuck finalize.
@@ -835,11 +914,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             return
         }
 
-        guard isServerReady else {
-            print("Server not ready, ignoring recording request")
-            updateStatus("Waiting for server...", icon: "hourglass")
-            return
-        }
+        guard canStartRecording() else { return }
 
         print("RecordingState: idle -> recording")
         recordingState = .recording
@@ -875,10 +950,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             print("AI Reply: ignoring start, current state: \(recordingState)")
             return
         }
-        guard isServerReady else {
-            updateStatus("Waiting for server...", icon: "hourglass")
-            return
-        }
+        guard canStartRecording() else { return }
         guard ContextualReplyManager.shared.isEnabled else {
             // Pressing the hotkey and getting nothing at all — no indicator, no
             // overlay, no sound — is indistinguishable from a broken hotkey, and
@@ -966,7 +1038,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         if audioRecorder?.wasRecordingTooShort == true {
             _ = audioRecorder?.stopRecording()
             audioRecorder?.cleanup()
-            Task { await transcriber?.cancelSession() }
+            cancelRecognition()
             updateStatus("Ready", icon: "mic.fill")
             RecordingOverlayController.shared.dismiss()
             recordingState = .idle
@@ -985,15 +1057,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         let audioURL = audioRecorder?.stopRecording()
         trace.mark("capture_stop")
 
+        let id = recordingID
         Task {
-            // The WAV is complete; no final preview upload or DELETE is needed.
-            var intentText: String?
-            if let audioURL = audioURL {
-                intentText = try? await transcriber?.transcribe(audioURL: audioURL, replacingSession: true, trace: trace)
-            } else {
-                await transcriber?.cancelSession()
-            }
-
+            guard id == recordingID else { return }
+            let intentText = await recognize(audioURL, trace: trace)
+            guard id == recordingID else { return }
             guard let intent = intentText, !intent.isEmpty else {
                 print("AI Reply: no speech detected, dismissing silently")
                 await MainActor.run {
@@ -1011,6 +1079,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
 
             // Wait for screenshot + agent selection to finish (may still be running if user was very fast)
             await self.aiReplySetupTask?.value
+            guard id == recordingID else { return }
             trace.mark("agent_setup_wait")
 
             // Generate LLM reply
@@ -1027,6 +1096,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
                 )
                 print("AI Reply: generated reply (\(reply.count) chars) using agent '\(agent?.name ?? "legacy")'")
 
+                guard id == recordingID else { return }
                 trace.mark("ai_generation")
 
                 // Save user's voice intent to history for debugging
@@ -1058,6 +1128,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
                     self.aiSelectedAgent = nil
                 }
             } catch {
+                guard id == recordingID else { return }
                 let errorMsg: String
                 if let aiError = error as? AIReplyError {
                     errorMsg = aiError.localizedDescription
@@ -1127,7 +1198,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         if case .userCancel = reason {
             _ = audioRecorder?.stopRecording()
             audioRecorder?.cleanup()
-            Task { await transcriber?.cancelSession() }
+            cancelRecognition()
             updateStatus("Ready", icon: "mic.fill")
             RecordingOverlayController.shared.dismiss()
             recordingState = .idle
@@ -1146,7 +1217,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         if case .userRelease = reason, audioRecorder?.wasRecordingTooShort == true {
             _ = audioRecorder?.stopRecording()
             audioRecorder?.cleanup()
-            Task { await transcriber?.cancelSession() }
+            cancelRecognition()
             updateStatus("Ready", icon: "mic.fill")
             RecordingOverlayController.shared.dismiss()
             recordingState = .idle
@@ -1179,20 +1250,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
 
         print("Recording stopped (\(reason)), finalizing transcription...")
 
+        let id = recordingID
         Task {
-            var text: String?
-            if let audioURL = audioURL {
-                do {
-                    text = try await transcriber?.transcribe(audioURL: audioURL, replacingSession: true, trace: trace)
-                } catch {
-                    print("Final transcription failed: \(error)")
-                }
-            } else {
-                await transcriber?.cancelSession()
-            }
-
+            guard id == recordingID else { return }
+            let text = await recognize(audioURL, trace: trace)
+            guard id == recordingID else { return }
             if let text = text, !text.isEmpty {
                 var processed = await self.processText(text)
+                guard id == recordingID else { return }
                 trace.mark("postprocess")
 
                 // Save to history (before upgrade notices corrupt the text)
@@ -1289,12 +1354,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
     /// Start periodic memory monitoring. Fires every 5 seconds on a utility queue.
     /// If phys_footprint exceeds threshold, dispatches stop to main thread.
     private func startMemoryMonitor() {
+        let threshold = memoryThresholdBytes
         let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
         timer.schedule(deadline: .now() + 5.0, repeating: 5.0, leeway: .seconds(1))
-        timer.setEventHandler { [weak self] in
+        timer.setEventHandler { @Sendable [weak self] in
             guard let self = self else { return }
             guard let footprint = Self.currentMemoryFootprint() else { return }
-            if footprint > self.memoryThresholdBytes {
+            if footprint > threshold {
                 let footprintMB = footprint / 1_000_000
                 let thresholdMB = self.memoryThresholdBytes / 1_000_000
                 print("MemoryMonitor: footprint \(footprintMB)MB exceeds threshold \(thresholdMB)MB")
@@ -1314,7 +1380,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
 
     /// Read current process physical memory footprint via Mach API.
     /// Returns bytes. Matches Activity Monitor "Memory" column.
-    static func currentMemoryFootprint() -> UInt64? {
+    nonisolated static func currentMemoryFootprint() -> UInt64? {
         var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(
             MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size
@@ -1335,18 +1401,56 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
     private var streamingStartTask: Task<Void, Never>?
     private var streamingGeneration = UUID()
 
+    private func cancelRecognition() {
+        if let dictation {
+            dictation.cancel()
+        } else {
+            Task { await transcriber?.cancelSession() }
+        }
+    }
+
+    private func recognize(_ url: URL?, trace: LatencyTrace) async -> String? {
+        guard let url else { cancelRecognition(); return nil }
+        do {
+            if let dictation {
+                // AUHAL has stopped. Drain even the sub-200 ms tail exactly once.
+                if let tail = audioRecorder?.drainNewSamples() { dictation.append(tail) }
+                let result = try await dictation.finish()
+                trace.mark("apple_dictation")
+                return SpeechEngines.formatApple(result)
+            }
+            return try await transcriber?.transcribe(audioURL: url, replacingSession: true, trace: trace)
+        } catch {
+            print("Final transcription failed: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    private func startChunkTimer() {
+        let timer = Timer(timeInterval: 0.2, target: self,
+                          selector: #selector(sendAudioChunk), userInfo: nil, repeats: true)
+        chunkTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
     private func startStreamingTranscription() {
         let generation = UUID()
         streamingGeneration = generation
+        if #available(macOS 26, *), engines.selected == .apple {
+            dictation = AppleDictation(locale: Locale(identifier: engines.localeID),
+                                       vocabulary: engines.vocabulary) { [weak self] text in
+                guard let self, self.streamingGeneration == generation, self.isRecording else { return }
+                RecordingOverlayController.shared.updateText(text)
+            }
+            startChunkTimer()
+            return
+        }
         streamingStartTask = Task { @MainActor in
             do {
                 _ = try await transcriber?.startSession()
                 guard !Task.isCancelled, generation == self.streamingGeneration,
                       case .recording = self.recordingState else { return }
-                let timer = Timer(timeInterval: 0.2, target: self,
-                                  selector: #selector(sendAudioChunk), userInfo: nil, repeats: true)
-                self.chunkTimer = timer
-                RunLoop.main.add(timer, forMode: .common)
+                self.startChunkTimer()
             } catch {
                 if !Task.isCancelled { print("Failed to start preview session: \(error)") }
             }
@@ -1368,6 +1472,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
     @objc private func sendAudioChunk() {
         guard case .recording = recordingState, lastChunkTask == nil else { return }
         guard let samples = audioRecorder?.drainNewSamples() else { return }
+        if let dictation {
+            dictation.append(samples)
+            return
+        }
         let generation = streamingGeneration
         lastChunkTask = Task { @MainActor in
             defer {

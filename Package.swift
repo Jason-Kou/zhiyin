@@ -34,6 +34,7 @@ let package = Package(
         .executableTarget(
             name: "ZhiYinSTT",
             path: "ZhiYin/CLI"
-        )
+        ),
+        .testTarget(name: "ZhiYinTests", dependencies: ["ZhiYin"])
     ]
 )
