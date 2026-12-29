@@ -22,7 +22,7 @@ ZhiYin is a macOS menu-bar app for lightning-fast voice input. Supports **14 lan
 - **Real-time preview** — Transcription appears live as you speak, finalized on release for best accuracy
 - **14 languages** — Chinese, English, Japanese, Korean, Cantonese, and more
 - **Auto language detection** — Let the model identify the language automatically
-- **Two STT models** — FunASR (default, optimized for Chinese) or Whisper Large v3 Turbo (99 languages)
+- **Speech engines** — FunASR (default), Whisper Q4, or Apple Dictation (macOS 26+)
 - **Traditional Chinese output** — Optional Simplified ↔ Traditional conversion
 - **Blazing fast** — ~0.5s transcription powered by MLX on Apple Silicon
 - **100% offline** — All processing on your Mac, nothing leaves the device
@@ -50,6 +50,12 @@ cd zhiyin
 
 **Requirements**: macOS 14.0+, Apple Silicon (M1/M2/M3/M4/M5), Python 3.10+
 
+
+## Switching speech engines
+
+On macOS 26+, choose **Speech Engine** in the menu bar to switch between Apple Dictation and the last MLX model. Changes during a recording apply to the next one. In **Settings → General → Recognition**, select a specific Apple dictation language (default Mandarin, China mainland). Download missing languages there. The MLX language setting, including automatic detection, stays separate.
+
+Retry Last Transcription and History use the selected engine and replace the saved text on success. Launching with Apple Dictation skips the Python service. Switching to MLX starts it and keeps it warm until quit. The separate `zhiyin-stt` CLI still requires this service. Building from source requires Xcode 26 or newer.
 
 ## Usage
 

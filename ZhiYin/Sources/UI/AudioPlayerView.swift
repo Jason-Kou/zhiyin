@@ -175,7 +175,7 @@ struct AudioPlayerView: View {
     let url: URL
     var onRetranscribe: ((String) -> Void)?
     @StateObject private var manager = AudioPlayerManager()
-    @AppStorage("sttEngine") private var sttEngine = "funasr"
+    @ObservedObject private var engines = SpeechEngines.shared
     @State private var isHovering = false
     @State private var isRetranscribing = false
     @State private var retranscribeState: RetranscribeState = .idle
@@ -186,6 +186,9 @@ struct AudioPlayerView: View {
 
     var body: some View {
         VStack(spacing: 8) {
+            if case .error(let message) = retranscribeState {
+                Text(message).font(.caption).foregroundStyle(.red).lineLimit(2)
+            }
             WaveformView(
                 samples: manager.waveformSamples,
                 currentTime: manager.currentTime,
@@ -235,16 +238,21 @@ struct AudioPlayerView: View {
                 }
 
                 if onRetranscribe != nil {
-                    Picker("", selection: $sttEngine) {
-                        Text("FunASR").tag("funasr")
-                        Text("Whisper Q4").tag("whisper")
+                    Picker("Speech engine", selection: Binding(
+                        get: { engines.selected }, set: { engines.select($0) }
+                    )) {
+                        ForEach(SpeechEngine.allCases, id: \.self) { engine in
+                            if engine != .apple || SpeechEngine.supportsApple {
+                                Text(engine.name).tag(engine)
+                                    .disabled(engine == .whisper && engine != engines.localEngine
+                                              && !ModelManager.shared.models.contains { $0.engine == "whisper" && $0.cached })
+                            }
+                        }
                     }
                     .labelsHidden()
-                    .frame(width: 110)
+                    .frame(width: 124)
                     .controlSize(.small)
-                    .onChange(of: sttEngine) {
-                        LanguageSettings.shared.notifyServer()
-                    }
+                    .disabled(engines.busy)
 
                     Button(action: retranscribe) {
                         Circle()
@@ -267,8 +275,8 @@ struct AudioPlayerView: View {
                             )
                     }
                     .buttonStyle(.plain)
-                    .disabled(isRetranscribing)
-                    .help("Retranscribe with selected engine")
+                    .disabled(isRetranscribing || engines.busy || !engines.ready)
+                    .help(engines.ready ? "Retranscribe with selected engine" : engines.status)
                 }
 
                 Spacer()
@@ -296,7 +304,8 @@ struct AudioPlayerView: View {
 
         Task {
             do {
-                let text = try await Self.transcribeFile(url: url)
+                let text = try await engines.replay(url)
+                guard !text.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
                 await MainActor.run {
                     isRetranscribing = false
                     retranscribeState = .success
@@ -313,34 +322,5 @@ struct AudioPlayerView: View {
                 await MainActor.run { retranscribeState = .idle }
             }
         }
-    }
-
-    /// Upload audio file to the local STT server for transcription.
-    private static func transcribeFile(url: URL) async throws -> String {
-        let serverURL = URL(string: "\(ServerConfig.baseURL)/transcribe")!
-        let boundary = UUID().uuidString
-        var request = URLRequest(url: serverURL)
-        request.httpMethod = "POST"
-        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = 60
-
-        let audioData = try Data(contentsOf: url)
-        var body = Data()
-        body.append("--\(boundary)\r\n".data(using: .utf8)!)
-        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n".data(using: .utf8)!)
-        body.append("Content-Type: audio/wav\r\n\r\n".data(using: .utf8)!)
-        body.append(audioData)
-        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
-        request.httpBody = body
-
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            throw NSError(domain: "Retranscribe", code: 1, userInfo: [NSLocalizedDescriptionKey: "Server error"])
-        }
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let text = json["text"] as? String else {
-            throw NSError(domain: "Retranscribe", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid response"])
-        }
-        return text
     }
 }
