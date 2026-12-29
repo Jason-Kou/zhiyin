@@ -12,6 +12,10 @@ enum SpeechEngine: String, CaseIterable {
         }
     }
 
+    // Apple consumes local PCM directly. MLX sends each batch over HTTP.
+    var previewInterval: TimeInterval { self == .apple ? 0.05 : 0.2 }
+    var overlayName: String { self == .apple ? "Apple" : name }
+
     static var supportsApple: Bool {
         if #available(macOS 26, *) { return true }
         return false

@@ -13,7 +13,9 @@ class RecordingOverlayController {
     /// WeChat-style green
     static let accentColor = NSColor(red: 0.35, green: 0.78, blue: 0.48, alpha: 1.0)
 
-    func show() {
+    func show(engine: SpeechEngine) {
+        toastDismissTimer?.invalidate()
+        viewModel.engine = engine
         viewModel.text = ""
         viewModel.state = .recording
 
@@ -31,11 +33,11 @@ class RecordingOverlayController {
         }
     }
 
+    @MainActor
     func updateText(_ text: String) {
-        DispatchQueue.main.async {
-            self.viewModel.text = text
-            self.updatePosition()
-        }
+        guard text != viewModel.text else { return }
+        viewModel.text = text
+        updatePosition()
     }
 
     func showTranscribing() {
@@ -55,7 +57,9 @@ class RecordingOverlayController {
 
     // MARK: - AI Reply overlay states
 
-    func showAIRecording() {
+    func showAIRecording(engine: SpeechEngine) {
+        toastDismissTimer?.invalidate()
+        viewModel.engine = engine
         viewModel.text = ""
         viewModel.state = .aiRecording
 
@@ -191,6 +195,7 @@ class RecordingOverlayViewModel: ObservableObject {
         case toastSuccess(message: String)  // Transient success toast
         case toastError(message: String)    // Transient error toast
     }
+    @Published var engine: SpeechEngine = .funasr
     @Published var text: String = ""
     @Published var state: State = .recording
 
@@ -234,11 +239,19 @@ struct RecordingOverlayView: View {
         }
     }
 
+    private var engineLabel: some View {
+        Text(viewModel.engine.overlayName)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.white)
+            .fixedSize()
+    }
+
     var body: some View {
         HStack(spacing: 8) {
             switch viewModel.state {
             case .recording:
                 RecordingMicIcon()
+                engineLabel
                 if !viewModel.text.isEmpty {
                     Text(viewModel.text)
                         .foregroundColor(.white)
@@ -271,7 +284,7 @@ struct RecordingOverlayView: View {
                     .lineLimit(1)
             case .aiRecording:
                 RecordingAIIcon()
-                Text("AI Reply: Recording...")
+                Text("AI · \(viewModel.engine.overlayName)")
                     .foregroundColor(.white)
                     .font(.system(size: 14, weight: .medium))
                 if !viewModel.text.isEmpty {

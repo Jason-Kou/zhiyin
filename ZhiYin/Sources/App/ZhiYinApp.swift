@@ -81,6 +81,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             switch recordingState {
             case .recording:
                 recordingID = UUID()
+                preview = PreviewTiming(engine: engines.selected)
                 engines.setBusy(true)
             case .idle:
                 dictation = nil
@@ -115,8 +116,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
     private let engines = SpeechEngines.shared
     private var dictation: DictationSession?
     private var serverStarted = false
+    private let accessItem = NSMenuItem(title: "Enable Accessibility for Hotkeys & Paste…",
+                                        action: #selector(openAccessibility), keyEquivalent: "")
     private let engineItem = NSMenuItem(title: "Speech Engine", action: nil, keyEquivalent: "")
     private var recordingID = UUID()
+    private var preview = PreviewTiming(engine: .funasr)
     private var recordingStartTime: Date?
 
     // MARK: - AI Reply State
@@ -196,13 +200,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         hotkeyManager?.onStartAIReply = { [weak self] in self?.startAIReplyRecording() }
         hotkeyManager?.onStopAIReply = { [weak self] in self?.stopAIReplyAndGenerate() }
 
-        // Refresh event tap a few times after launch.
-        // macOS doesn't immediately propagate Accessibility permission to running apps,
-        // so we recreate the tap to pick up the permission once it's effective.
-        for delay in [5.0, 15.0, 30.0] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                self?.hotkeyManager?.refreshEventTap()
-            }
+        // A permission prompt can stay open for minutes. Refresh once when
+        // access arrives, without resetting a held shortcut on a fixed timer.
+        if !TextInjector.hasAccessibilityPermission() {
+            refreshAfterAccessibilityGrant()
         }
 
         // Watch for hotkey changes from Settings
@@ -708,6 +709,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         statusMenuItem = NSMenuItem(title: "ZhiYin — Starting...", action: nil, keyEquivalent: "")
         statusMenuItem?.image = NSImage(systemSymbolName: "mic.fill", accessibilityDescription: nil)
         menu.addItem(statusMenuItem!)
+        accessItem.target = self
+        accessItem.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: nil)
+        menu.addItem(accessItem)
         if SpeechEngine.supportsApple {
             engineItem.image = NSImage(systemSymbolName: "waveform", accessibilityDescription: nil)
             menu.addItem(engineItem)
@@ -797,7 +801,25 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         engines.select(engine)
     }
 
+    private func refreshAfterAccessibilityGrant() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self else { return }
+            if TextInjector.hasAccessibilityPermission(), !self.isRecording {
+                self.hotkeyManager?.refreshEventTap()
+            } else {
+                self.refreshAfterAccessibilityGrant()
+            }
+        }
+    }
+
+    @objc private func openAccessibility() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     func menuWillOpen(_ menu: NSMenu) {
+        accessItem.isHidden = TextInjector.hasAccessibilityPermission()
         if SpeechEngine.supportsApple {
             let choices = NSMenu()
             for engine in [engines.localEngine, .apple] {
@@ -922,7 +944,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         mediaController?.pauseIfPlaying()
         updateStatus("Recording...", icon: "mic.badge.plus")
         startBlinkTimer()
-        RecordingOverlayController.shared.show()
+        RecordingOverlayController.shared.show(engine: preview.engine)
         audioRecorder?.startRecording()
         startStreamingTranscription()
         startSafetyTimer()
@@ -987,7 +1009,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         mediaController?.pauseIfPlaying()
         updateStatus("AI Reply...", icon: "sparkles")
         startBlinkTimer()
-        RecordingOverlayController.shared.showAIRecording()
+        RecordingOverlayController.shared.showAIRecording(engine: preview.engine)
         audioRecorder?.startRecording()
         startStreamingTranscription()
         startSafetyTimer()
@@ -1027,7 +1049,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
     }
 
     private func performAIReplyStop() {
-        let trace = LatencyTrace(mode: "ai_reply")
+        let trace = LatencyTrace(mode: "ai_reply", preview: preview)
         cancelSafetyTimer()
         cancelMemoryMonitor()
         stopBlinkTimer()
@@ -1180,7 +1202,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
 
     /// Executes the actual stop sequence after state has transitioned to .stopping.
     private func performStop(reason: StopReason) {
-        let trace = LatencyTrace(mode: "stt")
+        let trace = LatencyTrace(mode: "stt", preview: preview)
         // Cancel safety timers immediately for ALL stop reasons
         cancelSafetyTimer()
         cancelMemoryMonitor()
@@ -1426,8 +1448,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         }
     }
 
+    private func publishPreview(_ text: String) {
+        guard !text.isEmpty, isRecording else { return }
+        preview.receivedText()
+        RecordingOverlayController.shared.updateText(text)
+    }
+
     private func startChunkTimer() {
-        let timer = Timer(timeInterval: 0.2, target: self,
+        let timer = Timer(timeInterval: preview.engine.previewInterval, target: self,
                           selector: #selector(sendAudioChunk), userInfo: nil, repeats: true)
         chunkTimer = timer
         RunLoop.main.add(timer, forMode: .common)
@@ -1436,11 +1464,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
     private func startStreamingTranscription() {
         let generation = UUID()
         streamingGeneration = generation
-        if #available(macOS 26, *), engines.selected == .apple {
+        if #available(macOS 26, *), preview.engine == .apple {
             dictation = AppleDictation(locale: Locale(identifier: engines.localeID),
                                        vocabulary: engines.vocabulary) { [weak self] text in
                 guard let self, self.streamingGeneration == generation, self.isRecording else { return }
-                RecordingOverlayController.shared.updateText(text)
+                self.publishPreview(text)
             }
             startChunkTimer()
             return
@@ -1486,7 +1514,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
                 guard !Task.isCancelled, generation == self.streamingGeneration,
                       case .recording = self.recordingState else { return }
                 if let text = result?.text, !text.isEmpty {
-                    RecordingOverlayController.shared.updateText(text)
+                    self.publishPreview(text)
                 }
             } catch {
                 // The authoritative WAV remains available even if preview fails.

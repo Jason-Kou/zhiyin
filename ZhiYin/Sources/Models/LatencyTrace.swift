@@ -1,9 +1,28 @@
 import Foundation
 
+/// The clock starts at key-down, separately from the release-to-paste trace.
+/// No speech content is recorded. An absent firstPreviewMS means no live text.
+struct PreviewTiming {
+    let engine: SpeechEngine
+    let started: TimeInterval
+    private(set) var firstPreviewMS: Double?
+
+    init(engine: SpeechEngine, started: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        self.engine = engine
+        self.started = started
+    }
+
+    mutating func receivedText(at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard firstPreviewMS == nil else { return }
+        firstPreviewMS = ((now - started) * 1000).rounded()
+    }
+}
+
 /// Local metadata only. The ID joins client stages to server inference timings.
 final class LatencyTrace {
     let id = UUID().uuidString
     private let mode: String
+    private let preview: PreviewTiming
     private let started = ProcessInfo.processInfo.systemUptime
     private var previous: TimeInterval
     private var stages: [String: Double] = [:]
@@ -11,7 +30,8 @@ final class LatencyTrace {
     private let lock = NSLock()
     private static let writer = DispatchQueue(label: "com.zhiyin.latency-log", qos: .utility)
 
-    init(mode: String) {
+    init(mode: String, preview: PreviewTiming) {
+        self.preview = preview
         self.mode = mode
         previous = started
     }
@@ -29,11 +49,14 @@ final class LatencyTrace {
         lock.lock()
         guard !finished else { lock.unlock(); return }
         finished = true
-        let row: [String: Any] = [
+        var metadata: [String: Any] = [
+            "engine": preview.engine.rawValue,
             "timestamp": Date().timeIntervalSince1970, "request_id": id,
             "mode": mode, "outcome": outcome, "stages": stages,
             "total_ms": ((ProcessInfo.processInfo.systemUptime - started) * 1_000_000).rounded() / 1_000,
         ]
+        metadata["first_preview_ms"] = preview.firstPreviewMS
+        let row = metadata
         lock.unlock()
         Self.writer.async {
             // Logging is best-effort and never blocks text injection.

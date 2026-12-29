@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+- Apple Dictation now receives audio every 50 ms. The recording overlay names the current engine. Local timing logs include the engine and the time from recording start to first preview when available. A menu item links to Accessibility settings if hotkeys and paste lack permission.
+
 ### Added
 - On macOS 26 or later, switch between Apple Dictation and your MLX engine in the menu bar or General settings. Apple uses a dedicated on-device language, live previews, and personal dictionary hints. Changes during a recording apply to the next one. History, Retry Last Transcription, and AI Reply follow the selection.
 
