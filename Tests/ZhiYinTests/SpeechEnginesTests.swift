@@ -5,6 +5,19 @@ import Speech
 
 @MainActor
 final class SpeechEnginesTests: XCTestCase {
+    func testPreviewTimingIsPerRecording() async {
+        var first = PreviewTiming(engine: .apple, started: 1)
+        XCTAssertNil(first.firstPreviewMS)
+        first.receivedText(at: 1.825)
+        first.receivedText(at: 2.0)
+        XCTAssertEqual(first.firstPreviewMS, 825)
+        XCTAssertEqual(first.engine.previewInterval, 0.05)
+        let next = PreviewTiming(engine: .funasr)
+        XCTAssertNil(next.firstPreviewMS)
+        XCTAssertEqual(next.engine.previewInterval, 0.2)
+        XCTAssertEqual(SpeechEngine.whisper.previewInterval, 0.2)
+    }
+
     func testPreferencesAndOlderSystems() async throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
