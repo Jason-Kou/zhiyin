@@ -151,7 +151,8 @@ class HotkeyManager {
         }
     }
 
-    init(onStart: @escaping () -> Void, onStop: @escaping () -> Void) {
+    /// Tests pass `listens: false` to skip the Accessibility prompt and event tap.
+    init(onStart: @escaping () -> Void, onStop: @escaping () -> Void, listens: Bool = true) {
         self.onStartRecording = onStart
         self.onStopRecording = onStop
 
@@ -166,6 +167,7 @@ class HotkeyManager {
         let savedAI = UserDefaults.standard.string(forKey: "selectedAIHotkey") ?? HotkeyOption.fnOption.rawValue
         self.selectedAIHotkey = HotkeyOption(rawValue: savedAI) ?? .fnOption
 
+        guard listens else { return }
         requestAccessibilityIfNeeded()
         setupEventTap()
     }
@@ -453,7 +455,7 @@ class HotkeyManager {
         }
     }
 
-    private func handleKeyDown() {
+    func handleKeyDown() {
         if isHandsFreeMode {
             // In hands-free mode, next press stops recording
             isHandsFreeMode = false
@@ -480,7 +482,7 @@ class HotkeyManager {
         }
     }
 
-    private func handleKeyUp(pressDuration: TimeInterval) {
+    func handleKeyUp(pressDuration: TimeInterval) {
         if !isRecording {
             return
         }
@@ -537,7 +539,7 @@ class HotkeyManager {
         }
     }
 
-    private func handleAIKeyDown() {
+    func handleAIKeyDown() {
         print("HotkeyManager[AI]: handleAIKeyDown isRecording=\(isRecording) activeMode=\(activeMode)")
         if isRecording && activeMode == .aiReply {
             // Second press: stop AI recording and generate
@@ -561,6 +563,14 @@ class HotkeyManager {
     private func handleAIKeyUp(pressDuration: TimeInterval) {
         // AI hotkey is toggle-based: press to start, press again to stop.
         // Release has no effect.
+    }
+
+    /// Called externally when recording is started from the menu.
+    /// Nothing is held down, so it behaves like hands-free: the next press stops it.
+    func notifyRecordingStarted() {
+        isRecording = true
+        isHandsFreeMode = true
+        activeMode = .stt
     }
 
     /// Called externally when recording is stopped (e.g. from menu button)

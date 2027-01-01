@@ -879,6 +879,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         } else {
             startRecording()
             recordMenuItem?.title = "Stop Recording"
+            // The start can be refused (engine not ready, still finalizing).
+            if isRecording { hotkeyManager?.notifyRecordingStarted() }
         }
     }
 
@@ -1188,6 +1190,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         }
         print("RecordingState: \(recordingState) -> stopping(\(reason))")
         recordingState = .stopping(reason: reason)
+        // No hotkey press caused this stop, so HotkeyManager must be told.
+        if reason.isForceStop { hotkeyManager?.notifyRecordingStopped() }
         // Cancel is the same for both modes — stop everything, don't generate
         if case .userCancel = reason {
             performStop(reason: reason)
