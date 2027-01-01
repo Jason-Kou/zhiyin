@@ -92,7 +92,7 @@ class RecordingOverlayController {
             }, completionHandler: {
                 self.window?.orderOut(nil)
                 self.viewModel.text = ""
-                self.viewModel.state = .recording
+                self.viewModel.state = .hidden
             })
         }
     }
@@ -149,6 +149,7 @@ class RecordingOverlayController {
 
 class RecordingOverlayViewModel: ObservableObject {
     enum State {
+        case hidden                         // Off screen; must not contain a repeating animation
         case recording                      // STT: recording voice
         case transcribing                   // STT: waiting for transcription
         case forceStopped(message: String)  // STT: force-stopped (time/memory)
@@ -199,6 +200,8 @@ struct RecordingOverlayView: View {
     var body: some View {
         HStack(spacing: 8) {
             switch viewModel.state {
+            case .hidden:
+                EmptyView()
             case .recording:
                 RecordingMicIcon()
                 engineLabel
