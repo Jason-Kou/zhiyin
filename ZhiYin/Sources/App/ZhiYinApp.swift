@@ -123,12 +123,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
     private var preview = PreviewTiming(engine: .funasr)
     private var recordingStartTime: Date?
 
-    // MARK: - AI Reply State
-    private var aiReplyScreenshot: CGImage?
-    private var aiSelectedAgent: AIAgent?
-    private var aiReplySetupTask: Task<Void, Never>?
-    private var isAIReplyMode = false
-
     // MARK: - Safety Timers (SAFE-01, SAFE-02)
     private var safetyTimer: DispatchSourceTimer?
     private var memoryMonitor: DispatchSourceTimer?
@@ -197,8 +191,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             onStop: { [weak self] in self?.stopRecordingAndTranscribe() }
         )
         hotkeyManager?.onCancelRecording = { [weak self] in self?.cancelRecording() }
-        hotkeyManager?.onStartAIReply = { [weak self] in self?.startAIReplyRecording() }
-        hotkeyManager?.onStopAIReply = { [weak self] in self?.stopAIReplyAndGenerate() }
 
         // A permission prompt can stay open for minutes. Refresh once when
         // access arrives, without resetting a held shortcut on a fixed timer.
@@ -217,11 +209,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
                 let newOption = HotkeyOption(rawValue: saved) ?? .rightControl
                 if manager.selectedHotkey != newOption {
                     manager.selectedHotkey = newOption
-                }
-                let savedAI = UserDefaults.standard.string(forKey: "selectedAIHotkey") ?? HotkeyOption.none.rawValue
-                let newAIOption = HotkeyOption(rawValue: savedAI) ?? .none
-                if manager.selectedAIHotkey != newAIOption {
-                    manager.selectedAIHotkey = newAIOption
                 }
             }
         }
@@ -837,7 +824,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             engineItem.submenu = choices
         }
         recordMenuItem?.title = isRecording ? "Stop Recording" : "Start Recording"
-        recordMenuItem?.isEnabled = (isRecording && !isAIReplyMode) || (engines.ready && !engines.busy)
+        recordMenuItem?.isEnabled = isRecording || (engines.ready && !engines.busy)
         // Refresh enablement for "last transcription" actions each time the
         // menu opens — the underlying history is stored externally.
         copyLastMenuItem?.isEnabled = LastTranscriptionService.hasAny
@@ -906,12 +893,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         finalizeWatchdog?.cancel()
         finalizeWatchdog = nil
         finalizingSince = nil
-        aiReplySetupTask?.cancel()
-        aiReplySetupTask = nil
-
-        isAIReplyMode = false
-        aiReplyScreenshot = nil
-        aiSelectedAgent = nil
 
         RecordingOverlayController.shared.dismiss()
         flashStatus(status, icon: icon)
@@ -966,222 +947,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         requestStop(reason: .userRelease)
     }
 
-    // MARK: - AI Reply Flow
-
-    private func startAIReplyRecording() {
-        guard case .idle = recordingState else {
-            if escapedStuckFinalize() { return }
-            print("AI Reply: ignoring start, current state: \(recordingState)")
-            return
-        }
-        guard canStartRecording() else { return }
-        guard ContextualReplyManager.shared.isEnabled else {
-            // Pressing the hotkey and getting nothing at all — no indicator, no
-            // overlay, no sound — is indistinguishable from a broken hotkey, and
-            // that is exactly how it gets reported. Say which it is.
-            print("AI Reply is disabled")
-            flashStatus("AI Reply is off", icon: "sparkles.slash")
-            RecordingOverlayController.shared.showToast(
-                message: "AI Reply is off — enable it in Settings \u{2192} AI Agent",
-                isError: true,
-                duration: 3.0
-            )
-            return
-        }
-        // Screen Recording permission gate. Only relevant when the selected
-        // model supports vision — text-only models don't need a screenshot.
-        // macOS's own "allow screen recording" prompt jumps to the generic
-        // Privacy & Security pane; our alert deep-links to the Screen
-        // Recording pane directly so the user doesn't have to hunt.
-        if ContextualReplyManager.shared.currentModelSupportsVision,
-           !CGPreflightScreenCaptureAccess() {
-            showScreenRecordingPermissionAlert()
-            return
-        }
-
-        print("AI Reply: starting")
-        isAIReplyMode = true
-
-        // Set recording state and show overlay SYNCHRONOUSLY so that stop signals
-        // arriving from key release always find recordingState == .recording.
-        // The screenshot capture happens in background — it just needs to finish
-        // before stopAIReplyAndGenerate sends audio to the LLM.
-        recordingState = .recording
-        recordingStartTime = Date()
-        mediaController?.pauseIfPlaying()
-        updateStatus("AI Reply...", icon: "sparkles")
-        startBlinkTimer()
-        RecordingOverlayController.shared.showAIRecording(engine: preview.engine)
-        audioRecorder?.startRecording()
-        startStreamingTranscription()
-        startSafetyTimer()
-        startMemoryMonitor()
-
-        // Capture screenshot (only if model supports vision) and select agent in background
-        let needsVision = ContextualReplyManager.shared.currentModelSupportsVision
-        aiReplySetupTask = Task { @MainActor in
-            if needsVision {
-                do {
-                    self.aiReplyScreenshot = try await ScreenshotCapture.shared.captureFullScreen()
-                    print("AI Reply: screenshot captured")
-                } catch {
-                    print("AI Reply: screenshot failed: \(error.localizedDescription)")
-                    self.aiReplyScreenshot = nil
-                }
-            } else {
-                print("AI Reply: skipping screenshot (model does not support vision)")
-                self.aiReplyScreenshot = nil
-            }
-            // Select agent via 3-layer routing (bundleId → window title → LLM classification)
-            let agent = await AgentRouter.shared.selectAgent(screenshot: self.aiReplyScreenshot)
-            self.aiSelectedAgent = agent
-            print("AI Reply: selected agent '\(agent.name)'")
-        }
-    }
-
-    private func stopAIReplyAndGenerate() {
-        guard case .recording = recordingState, isAIReplyMode else {
-            if escapedStuckFinalize() { return }
-            print("AI Reply: ignoring stop, state=\(recordingState) aiMode=\(isAIReplyMode)")
-            return
-        }
-        print("AI Reply: stopping, will generate")
-        recordingState = .stopping(reason: .userRelease)
-        performAIReplyStop()
-    }
-
-    private func performAIReplyStop() {
-        let trace = LatencyTrace(mode: "ai_reply", preview: preview)
-        cancelSafetyTimer()
-        cancelMemoryMonitor()
-        stopBlinkTimer()
-        stopStreamingTranscription()
-        mediaController?.resumeIfWasPlaying()
-
-        // Check too-short recording
-        if audioRecorder?.wasRecordingTooShort == true {
-            _ = audioRecorder?.stopRecording()
-            audioRecorder?.cleanup()
-            cancelRecognition()
-            updateStatus("Ready", icon: "mic.fill")
-            RecordingOverlayController.shared.dismiss()
-            recordingState = .idle
-            isAIReplyMode = false
-            aiReplyScreenshot = nil
-            aiSelectedAgent = nil
-            aiReplySetupTask = nil
-            trace.finish("too_short")
-            return
-        }
-
-        recordingState = .finalizing
-        updateStatus("AI: Transcribing...", icon: "ellipsis.circle")
-        RecordingOverlayController.shared.showAIGenerating()
-
-        let audioURL = audioRecorder?.stopRecording()
-        trace.mark("capture_stop")
-
-        let id = recordingID
-        Task {
-            guard id == recordingID else { return }
-            let intentText = await recognize(audioURL, trace: trace)
-            guard id == recordingID else { return }
-            guard let intent = intentText, !intent.isEmpty else {
-                print("AI Reply: no speech detected, dismissing silently")
-                await MainActor.run {
-                    RecordingOverlayController.shared.dismiss()
-                    self.updateStatus("Ready", icon: "mic.fill")
-                    self.recordingState = .idle
-                    self.isAIReplyMode = false
-                    self.aiReplyScreenshot = nil
-                    self.aiSelectedAgent = nil
-                }
-                audioRecorder?.cleanup()
-                trace.finish("empty_or_failed")
-                return
-            }
-
-            // Wait for screenshot + agent selection to finish (may still be running if user was very fast)
-            await self.aiReplySetupTask?.value
-            guard id == recordingID else { return }
-            trace.mark("agent_setup_wait")
-
-            // Generate LLM reply
-            await MainActor.run {
-                RecordingOverlayController.shared.showAIGenerating()
-                self.updateStatus("AI: Generating...", icon: "sparkles")
-            }
-
-            let screenshot = self.aiReplyScreenshot  // nil when model doesn't support vision
-            let agent = self.aiSelectedAgent
-            do {
-                let reply = try await ContextualReplyManager.shared.generateReply(
-                    screenshot: screenshot, intent: intent, agent: agent
-                )
-                print("AI Reply: generated reply (\(reply.count) chars) using agent '\(agent?.name ?? "legacy")'")
-
-                guard id == recordingID else { return }
-                trace.mark("ai_generation")
-
-                // Save user's voice intent to history for debugging
-                let duration = self.recordingStartTime.map { Date().timeIntervalSince($0) } ?? 0
-                await MainActor.run {
-                    HistoryStore.shared.saveAIReply(
-                        intent: intent,
-                        agentName: agent?.name ?? "Assistant",
-                        duration: duration, tempAudioURL: audioURL
-                    )
-                }
-
-                trace.mark("history_save")
-                await MainActor.run {
-                    let injected = self.textInjector?.injectText(reply, onPastePosted: {
-                        trace.mark("paste_event")
-                        trace.finish("ok")
-                    }) ?? false
-                    if !injected { trace.finish("paste_unavailable") }
-                    if injected {
-                        self.flashStatus("AI: Done", icon: "checkmark.circle")
-                    } else {
-                        self.flashStatus("AI: No Permission", icon: "exclamationmark.triangle")
-                    }
-                    RecordingOverlayController.shared.dismiss()
-                    self.recordingState = .idle
-                    self.isAIReplyMode = false
-                    self.aiReplyScreenshot = nil
-                    self.aiSelectedAgent = nil
-                }
-            } catch {
-                guard id == recordingID else { return }
-                let errorMsg: String
-                if let aiError = error as? AIReplyError {
-                    errorMsg = aiError.localizedDescription
-                } else {
-                    errorMsg = error.localizedDescription
-                }
-                print("AI Reply: generation failed: \(errorMsg)")
-                trace.finish("ai_failed")
-
-                await MainActor.run {
-                    RecordingOverlayController.shared.showAIError(message: errorMsg)
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
-                        RecordingOverlayController.shared.dismiss()
-                    }
-                    self.flashStatus("AI: Failed", icon: "xmark.circle")
-                    self.recordingState = .idle
-                    self.isAIReplyMode = false
-                    self.aiReplyScreenshot = nil
-                    self.aiSelectedAgent = nil
-                }
-            }
-
-            audioRecorder?.cleanup()
-        }
-    }
-
     /// Single entry point for all stop triggers. Only the first caller
     /// that sees .recording transitions to .stopping; subsequent callers no-op.
-    /// Routes to AI Reply stop path when isAIReplyMode is active.
     private func requestStop(reason: StopReason) {
         guard case .recording = recordingState else {
             if case .userRelease = reason, escapedStuckFinalize() { return }
@@ -1192,16 +959,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         recordingState = .stopping(reason: reason)
         // No hotkey press caused this stop, so HotkeyManager must be told.
         if reason.isForceStop { hotkeyManager?.notifyRecordingStopped() }
-        // Cancel is the same for both modes — stop everything, don't generate
-        if case .userCancel = reason {
-            performStop(reason: reason)
-            return
-        }
-        if isAIReplyMode {
-            performAIReplyStop()
-        } else {
-            performStop(reason: reason)
-        }
+        performStop(reason: reason)
     }
 
     /// Executes the actual stop sequence after state has transitioned to .stopping.
@@ -1228,11 +986,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             updateStatus("Ready", icon: "mic.fill")
             RecordingOverlayController.shared.dismiss()
             recordingState = .idle
-            isAIReplyMode = false
-            aiReplyScreenshot = nil
-            aiSelectedAgent = nil
-            aiReplySetupTask?.cancel()
-            aiReplySetupTask = nil
             print("RecordingState: stopping(userCancel) -> idle")
             print("Recording cancelled")
             trace.finish("cancelled")
@@ -1247,9 +1000,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             updateStatus("Ready", icon: "mic.fill")
             RecordingOverlayController.shared.dismiss()
             recordingState = .idle
-            isAIReplyMode = false
-            aiReplyScreenshot = nil
-            aiSelectedAgent = nil
             print("RecordingState: stopping(userRelease) -> idle (too short)")
             print("Recording too short, ignored")
             trace.finish("too_short")
@@ -1321,8 +1071,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
                     }
                     RecordingOverlayController.shared.dismiss()
                     self.recordingState = .idle
-                    self.isAIReplyMode = false
-                    self.aiReplyScreenshot = nil
                     print("RecordingState: finalizing -> idle")
                 }
             } else {
@@ -1346,9 +1094,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
                         RecordingOverlayController.shared.dismiss()
                     }
                     self.recordingState = .idle
-                    self.isAIReplyMode = false
-                    self.aiReplyScreenshot = nil
-                    self.aiSelectedAgent = nil
                     print("RecordingState: finalizing -> idle")
                 }
             }
@@ -1689,24 +1434,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
 
     @objc func openAccessibilitySettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
-        }
-    }
-
-    private func showScreenRecordingPermissionAlert() {
-        // Triggering macOS's own access request here gets ZhiYin added to
-        // the Screen Recording list (even if grant is denied), which is
-        // the precondition for the user to flip the toggle manually.
-        _ = CGRequestScreenCaptureAccess()
-
-        let alert = NSAlert()
-        alert.messageText = "Screen Recording permission required"
-        alert.informativeText = "AI Agent reads your active window to pick the right agent and draft a reply. Grant access in System Settings → Privacy & Security → Screen & System Audio Recording, then try again."
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Open Settings")
-        alert.addButton(withTitle: "Cancel")
-        if alert.runModal() == .alertFirstButtonReturn,
-           let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
             NSWorkspace.shared.open(url)
         }
     }

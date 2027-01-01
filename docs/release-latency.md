@@ -34,8 +34,7 @@ there is no guaranteed speedup for every recording.
 
 `~/.zhiyin/logs/client-latency.jsonl` records monotonic elapsed milliseconds
 between recording stop, request preparation, recognition response, response
-decoding, postprocessing, history save and paste-event posting. AI reply mode
-also records setup wait and generation. `total_ms` runs from entering the stop
+decoding, postprocessing, history save and paste-event posting. `total_ms` runs from entering the stop
 handler to posting Cmd+V. The target application's actual display time cannot
 be observed by this measurement.
 
@@ -47,8 +46,7 @@ Do not add server durations to the client request duration: they overlap.
 Client stage durations are sequential, whereas `processing_ms` contains VAD
 and inference. Server timing begins after HTTP multipart parsing.
 
-Both logs contain metadata only (no transcript, prompt, audio, filename or
-screenshot), rotate at 1 MiB, and retain two backups. Logging failures do not
+Both logs contain metadata only (no transcript, prompt, audio or filename), rotate at 1 MiB, and retain two backups. Logging failures do not
 fail transcription. Override the server path with `ZHIYIN_PERFORMANCE_LOG`
 when running an isolated test server.
 

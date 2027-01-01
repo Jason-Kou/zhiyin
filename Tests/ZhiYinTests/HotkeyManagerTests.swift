@@ -13,8 +13,6 @@ final class HotkeyManagerTests: XCTestCase {
             onStop: { [weak self] in self?.events.append("stop") },
             listens: false
         )
-        manager.onStartAIReply = { [weak self] in self?.events.append("startAI") }
-        manager.onStopAIReply = { [weak self] in self?.events.append("stopAI") }
         return manager
     }
 
@@ -66,14 +64,6 @@ final class HotkeyManagerTests: XCTestCase {
         XCTAssertEqual(deliveredEvents(), ["stop"])
     }
 
-    func testAIHotkeyLeavesMenuStartedRecordingStoppable() {
-        let manager = makeManager()
-        manager.notifyRecordingStarted()
-        manager.handleAIKeyDown()
-        press(manager, for: 0.1)
-        XCTAssertEqual(deliveredEvents(), ["stop"])
-    }
-
     func testTapStartsAgainAfterMenuStartedRecordingEndsElsewhere() {
         let manager = makeManager()
         manager.notifyRecordingStarted()
@@ -92,10 +82,5 @@ final class HotkeyManagerTests: XCTestCase {
         events = []
         press(manager, for: 1)
         XCTAssertEqual(deliveredEvents(), ["start", "stop"])
-
-        events = []
-        manager.handleAIKeyDown()
-        manager.handleAIKeyDown()
-        XCTAssertEqual(deliveredEvents(), ["startAI", "stopAI"])
     }
 }

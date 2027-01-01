@@ -4,7 +4,6 @@ import SwiftUI
 
 enum SettingsTab: String, CaseIterable, Identifiable {
     case general = "General"
-    case aiAgent = "AI Agent"
     case history = "History"
     case dictionary = "Dictionary"
     case permissions = "Permissions"
@@ -22,7 +21,6 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .general: return "gear"
-        case .aiAgent: return "sparkles"
         case .history: return "clock.arrow.circlepath"
         case .dictionary: return "book.fill"
         case .permissions: return "lock.shield"
@@ -34,7 +32,6 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     var subtitle: String {
         switch self {
         case .general: return "Hotkey, language, device"
-        case .aiAgent: return "AI contextual reply"
         case .history: return "Transcription history"
         case .dictionary: return "Custom words & terms"
         case .permissions: return "System permissions"
@@ -106,7 +103,6 @@ struct SettingsView: View {
     private var detailContent: some View {
         switch selectedTab {
         case .general: GeneralTab()
-        case .aiAgent: AIAgentTab()
         case .history: HistorySettingsTab()
         case .dictionary: DictionaryView()
         case .permissions: PermissionsTab()

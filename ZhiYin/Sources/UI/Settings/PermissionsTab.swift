@@ -6,7 +6,6 @@ import AVFoundation
 struct PermissionsTab: View {
     @State private var micGranted = false
     @State private var accessibilityGranted = false
-    @State private var screenGranted = false
     @State private var pollTimer: Timer?
 
     var body: some View {
@@ -46,21 +45,9 @@ struct PermissionsTab: View {
                     settingsURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
                     onRefresh: { refreshPermissions() }
                 )
-
-                Divider()
-
-                PermissionRow(
-                    icon: "rectangle.dashed.badge.record",
-                    iconColor: .blue,
-                    title: "Screen & System Audio Recording",
-                    description: "Allow ZhiYin to capture the active window as context for AI Agent replies",
-                    isGranted: screenGranted,
-                    settingsURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
-                    onRefresh: { refreshPermissions() }
-                )
             }
 
-            if !micGranted || !accessibilityGranted || !screenGranted {
+            if !micGranted || !accessibilityGranted {
                 SettingsSection("Tips") {
                     Label("Accessibility may require restarting ZhiYin after granting", systemImage: "arrow.clockwise")
                         .font(.caption)
@@ -80,7 +67,6 @@ struct PermissionsTab: View {
     private func refreshPermissions() {
         micGranted = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         accessibilityGranted = TextInjector.hasAccessibilityPermission()
-        screenGranted = CGPreflightScreenCaptureAccess()
     }
 
     private func startPolling() {
