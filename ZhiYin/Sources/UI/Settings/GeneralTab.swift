@@ -108,6 +108,12 @@ struct GeneralTab: View {
                     }
                 }
 
+                if SpeechEngine.supportsApple {
+                    Text("Apple Dictation is usually faster. FunASR is usually more accurate.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 if engines.busy {
                     Text("Changes apply to the next recording.")
                         .font(.caption)
