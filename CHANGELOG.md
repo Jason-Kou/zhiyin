@@ -9,7 +9,7 @@
 - A recording started from the menu bar now stops with one hotkey press. After the time or memory limit ends a recording, starting the next one no longer needs an extra press.
 
 ### Added
-- On macOS 26 or later, switch between Apple Dictation and your MLX engine in the menu bar or General settings. Apple uses a dedicated on-device language, live previews, and personal dictionary hints. Changes during a recording apply to the next one. History, Retry Last Transcription, and AI Reply follow the selection.
+- On macOS 26 or later, switch between Apple Dictation and your MLX engine in the menu bar or General settings. Apple uses a dedicated on-device language, live previews, and personal dictionary hints. Changes during a recording apply to the next one. History, Retry Last Transcription, and AI Reply follow the selection. General settings note that Apple is usually faster and FunASR usually more accurate.
 
 ### Fixed
 - ZhiYin no longer uses CPU continuously after a recording ends. The hidden recording overlay kept running its microphone pulse animation.
