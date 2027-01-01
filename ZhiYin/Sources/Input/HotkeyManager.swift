@@ -99,13 +99,10 @@ enum HotkeyOption: String, CaseIterable, Identifiable {
 /// Manages global hotkey for recording with multi-mode support:
 /// - Quick tap (< 500ms): toggle recording on/off (hands-free)
 /// - Long press (> 500ms): push-to-talk (hold to record, release to stop)
-/// - Hold hotkey + press AI Reply key: switch to AI Reply mode (screenshot + voice -> LLM -> paste)
 class HotkeyManager {
     var onStartRecording: (() -> Void)?
     var onStopRecording: (() -> Void)?
     var onCancelRecording: (() -> Void)?
-    var onStartAIReply: (() -> Void)?
-    var onStopAIReply: (() -> Void)?
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -121,29 +118,6 @@ class HotkeyManager {
 
     private let briefPressThreshold: TimeInterval = 0.5
 
-    // MARK: - AI Reply mode (hotkey + configurable key)
-    /// Tracks which mode the current press activated
-    enum ActiveMode { case none, stt, aiReply }
-    private(set) var activeMode: ActiveMode = .none
-
-    /// The key code that triggers AI Reply when pressed while hotkey is held (default: 'L' = 0x25)
-    var aiReplyKeyCode: UInt16 {
-        didSet { UserDefaults.standard.set(Int(aiReplyKeyCode), forKey: "aiReplyKeyCode") }
-    }
-
-    /// Dedicated hotkey for AI Agent mode (independent from STT hotkey)
-    var selectedAIHotkey: HotkeyOption {
-        didSet {
-            UserDefaults.standard.set(selectedAIHotkey.rawValue, forKey: "selectedAIHotkey")
-            setupEventTap()
-        }
-    }
-
-    // AI Agent hotkey key-state (independent from STT hotkey state)
-    private var aiIsKeyDown = false
-    private var aiKeyDownTime: TimeInterval?
-    private var aiComboKeysDown: Set<UInt16> = []
-
     var selectedHotkey: HotkeyOption {
         didSet {
             UserDefaults.standard.set(selectedHotkey.rawValue, forKey: "selectedHotkey")
@@ -158,14 +132,6 @@ class HotkeyManager {
 
         let saved = UserDefaults.standard.string(forKey: "selectedHotkey") ?? HotkeyOption.leftControlOption.rawValue
         self.selectedHotkey = HotkeyOption(rawValue: saved) ?? .leftControlOption
-
-        // AI Reply trigger key (default: 'L' = keyCode 0x25 = 37)
-        let savedKeyCode = UserDefaults.standard.integer(forKey: "aiReplyKeyCode")
-        self.aiReplyKeyCode = savedKeyCode > 0 ? UInt16(savedKeyCode) : 0x25
-
-        // AI Agent dedicated hotkey (default: none/disabled)
-        let savedAI = UserDefaults.standard.string(forKey: "selectedAIHotkey") ?? HotkeyOption.fnOption.rawValue
-        self.selectedAIHotkey = HotkeyOption(rawValue: savedAI) ?? .fnOption
 
         guard listens else { return }
         requestAccessibilityIfNeeded()
@@ -279,16 +245,12 @@ class HotkeyManager {
         isKeyDown = false
         keyDownTime = nil
         comboKeysDown.removeAll()
-        aiIsKeyDown = false
-        aiKeyDownTime = nil
-        aiComboKeysDown.removeAll()
         // Only reset recording mode state when not actively recording.
         // Event tap refreshes can happen during recording (e.g. from the
-        // post-launch retry timers) — clearing mode state while recording
-        // leaves isRecording=true with activeMode=.none, a stuck state.
+        // post-launch retry timers) — clearing hands-free state while recording
+        // would leave the next press unable to stop it.
         if !isRecording {
             isHandsFreeMode = false
-            activeMode = .none
         }
     }
 
@@ -296,9 +258,9 @@ class HotkeyManager {
 
     private func handleKeyDownEvent(_ event: CGEvent) {
         let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
-        print("HotkeyManager: keyDown code=\(keyCode) (0x\(String(keyCode, radix: 16))) isRecording=\(isRecording) activeMode=\(activeMode) aiReplyKey=\(aiReplyKeyCode)")
+        print("HotkeyManager: keyDown code=\(keyCode) (0x\(String(keyCode, radix: 16))) isRecording=\(isRecording)")
 
-        // ESC = 0x35 (53) -- double-press to cancel recording (works in both STT and AI Agent modes)
+        // ESC = 0x35 (53) -- double-press to cancel recording
         if keyCode == 0x35 && isRecording {
             let now = ProcessInfo.processInfo.systemUptime
             if now - lastEscTime <= doubleEscInterval {
@@ -307,12 +269,7 @@ class HotkeyManager {
                 isHandsFreeMode = false
                 isKeyDown = false
                 keyDownTime = nil
-                aiIsKeyDown = false
-                aiKeyDownTime = nil
-                aiComboKeysDown.removeAll()
-                let previousMode = activeMode
-                activeMode = .none
-                print("HotkeyManager: double-ESC cancel (was \(previousMode))")
+                print("HotkeyManager: double-ESC cancel")
                 DispatchQueue.main.async { [weak self] in
                     self?.onCancelRecording?()
                 }
@@ -321,54 +278,11 @@ class HotkeyManager {
             }
             return
         }
-
-        // AI Reply trigger: Ctrl+Option+L pressed together (or L pressed while hotkey held)
-        // Check the event's modifier flags directly so simultaneous key presses work reliably.
-        if keyCode == aiReplyKeyCode {
-            let flags = event.flags
-            let hasModifiers: Bool
-            if selectedHotkey.isCombo, let comboKeys = selectedHotkey.comboKeys {
-                hasModifiers = comboKeys.allSatisfy { flags.contains($0.flag) }
-            } else if let targetFlag = selectedHotkey.cgFlag {
-                hasModifiers = flags.contains(targetFlag)
-            } else {
-                hasModifiers = false
-            }
-
-            if hasModifiers {
-                if isRecording && activeMode == .stt {
-                    // Already recording STT — switch to AI Reply
-                    print("HotkeyManager: AI Reply key pressed during STT, switching to AI Reply mode")
-                    activeMode = .aiReply
-                    DispatchQueue.main.async { [weak self] in
-                        self?.onCancelRecording?()
-                        self?.onStartAIReply?()
-                    }
-                } else if !isRecording {
-                    // Direct Ctrl+Option+L press — start AI Reply directly
-                    print("HotkeyManager: AI Reply combo detected (direct), starting AI Reply mode")
-                    activeMode = .aiReply
-                    isRecording = true
-                    isKeyDown = true
-                    keyDownTime = ProcessInfo.processInfo.systemUptime
-                    // Pre-populate comboKeysDown so modifier release is detected properly
-                    if let comboKeys = selectedHotkey.comboKeys {
-                        for key in comboKeys {
-                            comboKeysDown.insert(key.keyCode)
-                        }
-                    }
-                    DispatchQueue.main.async { [weak self] in
-                        self?.onStartAIReply?()
-                    }
-                }
-            }
-        }
     }
 
     private func handleFlagsChanged(_ event: CGEvent) {
         let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
 
-        // --- Process STT hotkey ---
         if selectedHotkey.isCombo {
             handleComboFlagsChanged(event, keyCode: keyCode)
         } else if let targetKeyCode = selectedHotkey.keyCode,
@@ -390,33 +304,6 @@ class HotkeyManager {
                 isKeyDown = false
                 keyDownTime = nil
                 handleKeyUp(pressDuration: pressDuration)
-            }
-        }
-
-        // --- Process AI Agent hotkey (independent state machine) ---
-        if selectedAIHotkey != .none {
-            if selectedAIHotkey.isCombo {
-                handleAIComboFlagsChanged(event, keyCode: keyCode)
-            } else if let targetKeyCode = selectedAIHotkey.keyCode,
-                      let targetFlag = selectedAIHotkey.cgFlag {
-                let flagActive = event.flags.contains(targetFlag)
-                let isOurKey = (keyCode == targetKeyCode)
-
-                if flagActive && isOurKey && !aiIsKeyDown {
-                    aiIsKeyDown = true
-                    aiKeyDownTime = ProcessInfo.processInfo.systemUptime
-                    handleAIKeyDown()
-                } else if !flagActive && aiIsKeyDown {
-                    let pressDuration: TimeInterval
-                    if let startTime = aiKeyDownTime {
-                        pressDuration = ProcessInfo.processInfo.systemUptime - startTime
-                    } else {
-                        pressDuration = 1.0
-                    }
-                    aiIsKeyDown = false
-                    aiKeyDownTime = nil
-                    handleAIKeyUp(pressDuration: pressDuration)
-                }
             }
         }
     }
@@ -460,21 +347,13 @@ class HotkeyManager {
             // In hands-free mode, next press stops recording
             isHandsFreeMode = false
             isRecording = false
-            let stoppingMode = activeMode
-            activeMode = .none
             DispatchQueue.main.async { [weak self] in
-                if stoppingMode == .aiReply {
-                    self?.onStopAIReply?()
-                } else {
-                    self?.onStopRecording?()
-                }
+                self?.onStopRecording?()
             }
             return
         }
 
         if !isRecording {
-            // Start normal STT mode (AI Reply is triggered by pressing the AI key during recording)
-            activeMode = .stt
             isRecording = true
             DispatchQueue.main.async { [weak self] in
                 self?.onStartRecording?()
@@ -494,75 +373,10 @@ class HotkeyManager {
             // Long press -> PTT release, stop recording
             isRecording = false
             isHandsFreeMode = false
-            let stoppingMode = activeMode
-            activeMode = .none
             DispatchQueue.main.async { [weak self] in
-                if stoppingMode == .aiReply {
-                    self?.onStopAIReply?()
-                } else {
-                    self?.onStopRecording?()
-                }
+                self?.onStopRecording?()
             }
         }
-    }
-
-    // MARK: - AI Agent Hotkey Handlers
-
-    private func handleAIComboFlagsChanged(_ event: CGEvent, keyCode: UInt16) {
-        guard let comboKeys = selectedAIHotkey.comboKeys else { return }
-        guard let matchedKey = comboKeys.first(where: { $0.keyCode == keyCode }) else { return }
-
-        let flagActive = event.flags.contains(matchedKey.flag)
-        if flagActive {
-            aiComboKeysDown.insert(keyCode)
-        } else {
-            aiComboKeysDown.remove(keyCode)
-        }
-
-        let allDown = comboKeys.allSatisfy { aiComboKeysDown.contains($0.keyCode) }
-        print("HotkeyManager[AI]: flagsChanged key=0x\(String(keyCode, radix: 16)) active=\(flagActive) aiKeysDown=\(aiComboKeysDown) allDown=\(allDown) aiIsKeyDown=\(aiIsKeyDown)")
-
-        if allDown && !aiIsKeyDown {
-            aiIsKeyDown = true
-            aiKeyDownTime = ProcessInfo.processInfo.systemUptime
-            handleAIKeyDown()
-        } else if !allDown && aiIsKeyDown {
-            let pressDuration: TimeInterval
-            if let startTime = aiKeyDownTime {
-                pressDuration = ProcessInfo.processInfo.systemUptime - startTime
-            } else {
-                pressDuration = 1.0
-            }
-            aiIsKeyDown = false
-            aiKeyDownTime = nil
-            handleAIKeyUp(pressDuration: pressDuration)
-        }
-    }
-
-    func handleAIKeyDown() {
-        print("HotkeyManager[AI]: handleAIKeyDown isRecording=\(isRecording) activeMode=\(activeMode)")
-        if isRecording && activeMode == .aiReply {
-            // Second press: stop AI recording and generate
-            isRecording = false
-            activeMode = .none
-            print("HotkeyManager[AI]: toggle OFF — stopping AI recording")
-            DispatchQueue.main.async { [weak self] in
-                self?.onStopAIReply?()
-            }
-        } else if !isRecording && activeMode == .none {
-            // First press: start AI recording
-            activeMode = .aiReply
-            isRecording = true
-            print("HotkeyManager[AI]: toggle ON — starting AI recording")
-            DispatchQueue.main.async { [weak self] in
-                self?.onStartAIReply?()
-            }
-        }
-    }
-
-    private func handleAIKeyUp(pressDuration: TimeInterval) {
-        // AI hotkey is toggle-based: press to start, press again to stop.
-        // Release has no effect.
     }
 
     /// Called externally when recording is started from the menu.
@@ -570,13 +384,11 @@ class HotkeyManager {
     func notifyRecordingStarted() {
         isRecording = true
         isHandsFreeMode = true
-        activeMode = .stt
     }
 
     /// Called externally when recording is stopped (e.g. from menu button)
     func notifyRecordingStopped() {
         isRecording = false
         isHandsFreeMode = false
-        activeMode = .none
     }
 }

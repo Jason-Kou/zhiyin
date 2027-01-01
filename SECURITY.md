@@ -25,17 +25,10 @@ they are used for:
 |---|---|---|
 | Microphone | Recording speech to transcribe | Only while the hotkey is held — there is no always-listening mode |
 | Accessibility | Global hotkey capture, and simulating Cmd+V to paste the result | Keyboard events are inspected for the configured hotkey only |
-| Screen Recording | AI Agent reads the frontmost window to draft a contextual reply | Only when the AI Agent hotkey is used, and only if the feature is enabled |
 
 Transcription runs entirely on-device; audio never leaves the machine. Recordings
 and transcripts are stored unencrypted under `~/.zhiyin/recordings/` and can be
 disabled or auto-expired in Settings → History.
-
-The **AI Agent is the one feature that can send data off-device.** When configured
-with a remote provider (OpenRouter, Google Gemini, or a custom OpenAI-compatible
-endpoint), your spoken intent and a screenshot of the frontmost window are sent to
-that provider. Choosing Ollama or a local CLI keeps everything on-device. API keys
-are stored in the macOS Keychain.
 
 ## Scope
 

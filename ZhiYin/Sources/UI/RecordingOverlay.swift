@@ -55,43 +55,6 @@ class RecordingOverlayController {
         }
     }
 
-    // MARK: - AI Reply overlay states
-
-    func showAIRecording(engine: SpeechEngine) {
-        toastDismissTimer?.invalidate()
-        viewModel.engine = engine
-        viewModel.text = ""
-        viewModel.state = .aiRecording
-
-        if window == nil {
-            createWindow()
-        }
-        updatePosition()
-        window?.orderFront(nil)
-
-        // Animate in
-        window?.alphaValue = 0
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.2
-            window?.animator().alphaValue = 1
-        }
-    }
-
-    func showAIGenerating() {
-        DispatchQueue.main.async {
-            self.viewModel.text = ""
-            self.viewModel.state = .aiGenerating
-            self.updatePosition()
-        }
-    }
-
-    func showAIError(message: String) {
-        DispatchQueue.main.async {
-            self.viewModel.state = .aiError(message: message)
-            self.updatePosition()
-        }
-    }
-
     // MARK: - Transient Toasts
 
     /// Show a success or error toast for `duration` seconds, then auto-dismiss.
@@ -189,23 +152,12 @@ class RecordingOverlayViewModel: ObservableObject {
         case recording                      // STT: recording voice
         case transcribing                   // STT: waiting for transcription
         case forceStopped(message: String)  // STT: force-stopped (time/memory)
-        case aiRecording                    // AI Reply: recording voice
-        case aiGenerating                   // AI Reply: waiting for LLM response
-        case aiError(message: String)       // AI Reply: error state
         case toastSuccess(message: String)  // Transient success toast
         case toastError(message: String)    // Transient error toast
     }
     @Published var engine: SpeechEngine = .funasr
     @Published var text: String = ""
     @Published var state: State = .recording
-
-    /// Whether the current state is an AI Reply state
-    var isAIState: Bool {
-        switch state {
-        case .aiRecording, .aiGenerating, .aiError: return true
-        default: return false
-        }
-    }
 
     /// Whether the current state is a transient toast
     var isToastState: Bool {
@@ -223,8 +175,6 @@ struct RecordingOverlayView: View {
 
     /// WeChat green for STT states
     private let pillColor = Color(red: 0.35, green: 0.78, blue: 0.48)
-    /// Purple/blue for AI Reply states
-    private let aiPillColor = Color(red: 0.45, green: 0.40, blue: 0.85)
     /// Neutral dark for transient success toasts
     private let toastSuccessColor = Color(red: 0.20, green: 0.55, blue: 0.35)
     /// Desaturated red for transient error toasts
@@ -235,7 +185,7 @@ struct RecordingOverlayView: View {
         switch viewModel.state {
         case .toastSuccess: return toastSuccessColor
         case .toastError: return toastErrorColor
-        default: return viewModel.isAIState ? aiPillColor : pillColor
+        default: return pillColor
         }
     }
 
@@ -278,39 +228,6 @@ struct RecordingOverlayView: View {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundColor(.white)
                     .font(.system(size: 14))
-                Text(message)
-                    .foregroundColor(.white)
-                    .font(.system(size: 14, weight: .medium))
-                    .lineLimit(1)
-            case .aiRecording:
-                RecordingAIIcon()
-                Text("AI · \(viewModel.engine.overlayName)")
-                    .foregroundColor(.white)
-                    .font(.system(size: 14, weight: .medium))
-                if !viewModel.text.isEmpty {
-                    Text(viewModel.text)
-                        .foregroundColor(.white.opacity(0.85))
-                        .font(.system(size: 12, weight: .regular))
-                        .lineLimit(1)
-                        .truncationMode(.head)
-                }
-            case .aiGenerating:
-                ZStack {
-                    ProgressView()
-                        .scaleEffect(0.7)
-                        .colorScheme(.dark)
-                }
-                .frame(width: 28, height: 28)
-                Text("AI: Generating reply...")
-                    .foregroundColor(.white.opacity(0.85))
-                    .font(.system(size: 14, weight: .medium))
-            case .aiError(let message):
-                ZStack {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundColor(.white)
-                        .font(.system(size: 16))
-                }
-                .frame(width: 28, height: 28)
                 Text(message)
                     .foregroundColor(.white)
                     .font(.system(size: 14, weight: .medium))
@@ -371,33 +288,6 @@ struct RecordingMicIcon: View {
                 )
 
             Image(systemName: "mic.fill")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundColor(.white)
-        }
-        .frame(width: 28, height: 28)
-        .onAppear { isPulsing = true }
-    }
-}
-
-// MARK: - Animated AI Icon
-
-struct RecordingAIIcon: View {
-    @State private var isPulsing = false
-
-    var body: some View {
-        ZStack {
-            // Pulse ring
-            Circle()
-                .fill(Color.white.opacity(0.25))
-                .frame(width: 28, height: 28)
-                .scaleEffect(isPulsing ? 1.3 : 1.0)
-                .opacity(isPulsing ? 0 : 0.5)
-                .animation(
-                    .easeInOut(duration: 1.0).repeatForever(autoreverses: false),
-                    value: isPulsing
-                )
-
-            Image(systemName: "sparkles")
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundColor(.white)
         }

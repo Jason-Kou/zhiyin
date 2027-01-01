@@ -32,7 +32,6 @@ func getAudioInputDevices() -> [AudioInputDevice] {
 struct GeneralTab: View {
     @AppStorage("inputDeviceUID") private var inputDeviceUID = "default"
     @AppStorage("selectedHotkey") private var selectedHotkeyRaw = HotkeyOption.leftControlOption.rawValue
-    @AppStorage("selectedAIHotkey") private var selectedAIHotkeyRaw = HotkeyOption.fnOption.rawValue
     @AppStorage("outputTraditionalChinese") private var outputTraditionalChinese = false
     @AppStorage("convertChineseNumerals") private var convertChineseNumerals = false
     @AppStorage("recognitionLanguage") private var recognitionLanguage = "auto"
@@ -48,18 +47,14 @@ struct GeneralTab: View {
         )
     }
 
-    private var aiHotkey: HotkeyOption {
-        HotkeyOption(rawValue: selectedAIHotkeyRaw) ?? .fnOption
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             SettingsSection("Hotkey") {
                 SettingRow("Record Hotkey") {
-                    HotkeyPicker(selection: selectedHotkey, reservedBy: aiHotkey)
+                    HotkeyPicker(selection: selectedHotkey)
                         .frame(width: 220)
                 }
-                Text("Press to start, press again to stop. Double-press ESC to cancel. The AI Agent Hotkey (\(aiHotkey.displayName)) is greyed out to prevent conflicts.")
+                Text("Press to start, press again to stop. Double-press ESC to cancel.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

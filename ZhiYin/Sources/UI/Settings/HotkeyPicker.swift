@@ -1,22 +1,16 @@
 import SwiftUI
 
-// MARK: - Hotkey Picker (cross-disables the option in use by the other role)
+// MARK: - Hotkey Picker
 
-/// Menu-style picker for HotkeyOption. Greys out the option currently used
-/// by the other role (Record vs AI Agent) so the same combo can't drive two
-/// independent state machines — the event tap only delivers the press once,
-/// whichever handler wins and the other goes silent.
+/// Menu-style picker for HotkeyOption.
 struct HotkeyPicker: View {
     @Binding var selection: HotkeyOption
-    /// The hotkey used by the sibling role; rendered disabled in the menu.
-    let reservedBy: HotkeyOption
 
     var body: some View {
         Menu {
             ForEach(HotkeyOption.allCases) { option in
-                let isReserved = option != .none && option == reservedBy
                 Button {
-                    if !isReserved { selection = option }
+                    selection = option
                 } label: {
                     HStack {
                         if selection == option {
@@ -25,7 +19,6 @@ struct HotkeyPicker: View {
                         Text("\(option.symbol) \(option.displayName)")
                     }
                 }
-                .disabled(isReserved)
             }
         } label: {
             HStack {

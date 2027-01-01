@@ -30,7 +30,6 @@
 - **个人词典** — 自定义专业术语纠正
 - **Power Mode** — 按应用自动切换配置
 - **AI 润色** — 通过本地 Ollama LLM 可选文本优化
-- **AI Agent**（0.9 新增）— 按住快捷键说出意图，松开即根据屏幕内容生成回复。内置 Email / Instant Message / Assistant 三种角色，根据前台应用（Mail、Outlook、Slack、Gmail、微信等）自动选择。支持 Ollama、OpenRouter、Google Gemini 及任意 OpenAI 兼容接口。
 - **快速回溯**（0.9 新增）— `⇧⌘C` 复制最近一次转写结果；菜单里可对保存的音频重跑一次 STT，第一次识别不准时用来"补一刀"。
 - **完全免费** — 无每日次数限制，无需账号，没有付费版
 
@@ -110,7 +109,7 @@ $12 买断解锁无限次，该机制已关闭。
 ```
 zhiyin/
 ├── ZhiYin/Sources/     # Swift 应用
-│   ├── AI/             # Agent、模型供应商、上下文回复
+│   ├── AI/             # 可选文本润色（本地 Ollama）
 │   ├── App/            # 入口、AppDelegate
 │   ├── Audio/          # 录音模块
 │   ├── Context/        # 选中文字 / 浏览器 URL 捕获

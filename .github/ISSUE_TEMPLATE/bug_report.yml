@@ -80,6 +80,6 @@ body:
       label: Anything else
       description: >
         Which language you were speaking, which hotkey is configured, which STT
-        engine, whether the AI Agent was involved, and whether it is reproducible.
+        engine, and whether it is reproducible.
     validations:
       required: false

@@ -26,8 +26,6 @@
 	<string>ZhiYin needs microphone access to capture your voice for speech-to-text transcription.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
-	<key>NSScreenCaptureUsageDescription</key>
-	<string>ZhiYin needs Screen Recording access to capture screenshots for AI Reply context. The screenshot is sent to your local LLM server only.</string>
 	<key>SUFeedURL</key>
 	<string>https://zhiyin.app/appcast.xml</string>
 </dict>
