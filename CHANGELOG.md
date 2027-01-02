@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.1.0] - 2027-01-01
+
 ### Changed
 - Apple Dictation now receives audio every 50 ms. The recording overlay names the current engine. Local timing logs include the engine and the time from recording start to first preview when available. A menu item links to Accessibility settings if hotkeys and paste lack permission.
 
