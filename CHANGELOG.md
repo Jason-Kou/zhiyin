@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [1.1.1] - 2027-01-01
+
+### Added
+- Opening ZhiYin again while it is running (from Applications, Spotlight or the Dock) now shows Settings. This helps when the notch hides the menu bar icon.
+
 ## [1.1.0] - 2027-01-01
 
 ### Changed

@@ -256,6 +256,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         }
     }
 
+    /// The notch can hide the menu bar icon, so opening the running app again
+    /// (Finder, Spotlight or Dock) also leads to Settings.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        // `hasVisibleWindows` can include the floating overlay; only normal windows matter.
+        if NSApp.windows.contains(where: { $0.isVisible && $0.level == .normal }) { return true }
+        openSettings()
+        return false
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         stopBlinkTimer()
         stopPythonServer()
