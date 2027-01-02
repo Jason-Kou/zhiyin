@@ -55,6 +55,37 @@ final class SpeechEnginesTests: XCTestCase {
         XCTAssertEqual(SpeechEngines(defaults: defaults).selected, .funasr)
     }
 
+    // Optional integration test. Name a dictation locale this Mac lacks, such
+    // as zh_CN. It is downloaded for real and stays installed. Needs en_US.
+    func testMissingLanguageDownloadsAutomatically() async throws {
+        guard #available(macOS 26, *),
+              let missing = ProcessInfo.processInfo.environment["ZHIYIN_TEST_MISSING_LOCALE"] else {
+            throw XCTSkip("Set ZHIYIN_TEST_MISSING_LOCALE for a real download")
+        }
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(missing, forKey: "appleDictationLocale")
+        let engines = SpeechEngines(defaults: defaults)
+        engines.onChange = { [weak engines] in engines?.prepareApple() }
+        engines.select(.apple)
+        for _ in 0..<1000 where !engines.appleStatus.hasPrefix("Downloading") { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(engines.appleStatus.hasPrefix("Downloading"), engines.appleStatus)
+        XCTAssertFalse(engines.installed.contains(missing))
+
+        engines.selectLocale("en_US")
+        for _ in 0..<100 where engines.preparing { try await Task.sleep(for: .milliseconds(100)) }
+        XCTAssertTrue(engines.ready, engines.status)
+        let ready = engines.status
+        try await Task.sleep(for: .seconds(3))
+        XCTAssertEqual(engines.status, ready)
+
+        engines.selectLocale(missing)
+        for _ in 0..<3000 where engines.preparing { try await Task.sleep(for: .milliseconds(100)) }
+        XCTAssertTrue(engines.ready, engines.status)
+        XCTAssertTrue(engines.installed.contains(missing))
+    }
+
     // Optional integration test. Supply a 16 kHz mono Mandarin WAV and run
     // with the local FunASR service and zh_CN dictation assets already present.
     func testLocalRoundTrip() async throws {
