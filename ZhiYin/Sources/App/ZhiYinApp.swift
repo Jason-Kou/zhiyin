@@ -1,6 +1,7 @@
 import SwiftUI
 import SwiftData
 import AudioToolbox
+import Carbon
 
 // Strong reference to keep delegate alive (NSApplication.delegate is weak)
 @MainActor private let appDelegate = AppDelegate()
@@ -221,6 +222,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             }
         }
 
+        registerSettingsHotkey()
+
         // Bug #4: when a manual Settings check finds an update, refresh the status menu
         NotificationCenter.default.addObserver(
             forName: .zhiyinUpdateFound,
@@ -254,6 +257,23 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
                 self?.openSettings()
             }
         }
+    }
+
+    /// Control+Option+Command+Z opens Settings from any app. A Carbon hotkey works
+    /// without Accessibility permission and keeps the keys from the front app.
+    func registerSettingsHotkey() {
+        var pressed = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(), { _, _, delegate in
+            let delegate = Unmanaged<AppDelegate>.fromOpaque(delegate!).takeUnretainedValue()
+            MainActor.assumeIsolated { delegate.openSettings() }
+            return noErr
+        }, 1, &pressed, Unmanaged.passUnretained(self).toOpaque(), nil)
+
+        var hotkey: EventHotKeyRef?
+        let status = RegisterEventHotKey(UInt32(kVK_ANSI_Z), UInt32(controlKey | optionKey | cmdKey),
+                                         EventHotKeyID(signature: 0x5A59_494E, id: 1),
+                                         GetApplicationEventTarget(), 0, &hotkey)
+        if status != noErr { print("Settings hotkey unavailable: \(status)") }
     }
 
     /// The notch can hide the menu bar icon, so opening the running app again
