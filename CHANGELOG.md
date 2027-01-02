@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- The paste log in `/tmp/zhiyin-injector.log` no longer contains dictated text or clipboard content, only times, lengths and status. History is unchanged.
+
 ## [1.1.1] - 2027-01-01
 
 ### Added

@@ -4,6 +4,7 @@ import Carbon
 /// Injects recognized text into the currently focused application
 class TextInjector {
 
+    /// Written to a file other local users can read: never pass dictated or clipboard text.
     private static func log(_ msg: String) {
         let ts = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
         let line = "[\(ts)] \(msg)\n"
@@ -68,7 +69,7 @@ class TextInjector {
 
         // Verify clipboard was actually set
         let verify = pasteboard.string(forType: .string)
-        Self.log("clipboard verify: \(verify == text ? "OK" : "MISMATCH: got \(verify?.prefix(50) ?? "nil")")")
+        Self.log("clipboard verify: \(verify == text ? "OK" : "MISMATCH: got length=\(verify?.count ?? 0)")")
 
         // 50ms delay: let pasteboard write propagate before simulating Cmd+V
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
@@ -91,7 +92,7 @@ class TextInjector {
             }
         }
 
-        Self.log("injectText scheduled, text=\(text)")
+        Self.log("injectText scheduled")
         return true
     }
 
