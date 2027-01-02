@@ -90,27 +90,32 @@ final class SpeechEngines: ObservableObject {
         onChange?()
     }
 
-    func prepareApple(download: Bool = false) {
+    func prepareApple() {
         preparation?.cancel()
         appleReady = false
         preparing = false
         guard #available(macOS 26, *), selected == .apple else { return }
         preparing = true
-        appleStatus = download ? "Downloading language…" : "Checking dictation languages…"
+        appleStatus = "Checking dictation languages…"
         preparation = Task { [localeID] in
             do {
-                if download {
-                    let locale = Locale(identifier: localeID)
-                    let module = DictationTranscriber(locale: locale, preset: .progressiveLongDictation)
-                    if let request = try await AssetInventory.assetInstallationRequest(supporting: [module]) {
-                        try await request.downloadAndInstall()
-                    }
-                }
                 let all = await DictationTranscriber.supportedLocales.map(\.identifier)
-                let installed = await DictationTranscriber.installedLocales.map(\.identifier)
+                var installed = await DictationTranscriber.installedLocales.map(\.identifier)
                 guard !Task.isCancelled else { return }
                 self.installed = Set(installed)
                 self.locales = all.sorted { self.languageName($0) < self.languageName($1) }
+                if all.contains(localeID) && !installed.contains(localeID) {
+                    appleStatus = "Downloading \(languageName(localeID))…"
+                    onApplePrepared?()
+                    let module = DictationTranscriber(locale: Locale(identifier: localeID), preset: .progressiveLongDictation)
+                    if let request = try await AssetInventory.assetInstallationRequest(supporting: [module]) {
+                        try Task.checkCancellation()
+                        try await request.downloadAndInstall()
+                    }
+                    installed = await DictationTranscriber.installedLocales.map(\.identifier)
+                    guard !Task.isCancelled else { return }
+                    self.installed = Set(installed)
+                }
                 // Shared system dictation assets can already work even when
                 // AssetInventory reports .supported for this particular app.
                 appleReady = installed.contains(localeID)
@@ -119,7 +124,7 @@ final class SpeechEngines: ObservableObject {
                 } else if !all.contains(localeID) {
                     appleStatus = "Unavailable. Choose another language in Settings."
                 } else {
-                    appleStatus = "Download \(languageName(localeID)) in Settings → General."
+                    appleStatus = "Couldn't install \(languageName(localeID)). Try again in Settings → General."
                 }
             } catch {
                 guard !Task.isCancelled else { return }

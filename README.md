@@ -52,7 +52,7 @@ cd zhiyin
 
 ## Switching speech engines
 
-On macOS 26+, choose **Speech Engine** in the menu bar to switch between Apple Dictation and the last MLX model. Changes during a recording apply to the next one. In **Settings → General → Recognition**, select a specific Apple dictation language (default Mandarin, China mainland). Download missing languages there. The MLX language setting, including automatic detection, stays separate.
+On macOS 26+, choose **Speech Engine** in the menu bar to switch between Apple Dictation and the last MLX model. Changes during a recording apply to the next one. In **Settings → General → Recognition**, select a specific Apple dictation language (default Mandarin, China mainland). Missing languages download automatically when selected. The MLX language setting, including automatic detection, stays separate.
 
 Retry Last Transcription and History use the selected engine and replace the saved text on success. Launching with Apple Dictation skips the Python service. Switching to MLX starts it and keeps it warm until quit. The separate `zhiyin-stt` CLI still requires this service. Building from source requires Xcode 26 or newer.
 

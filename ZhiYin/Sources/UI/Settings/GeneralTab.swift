@@ -261,11 +261,7 @@ struct GeneralTab: View {
             if engines.preparing {
                 ProgressView().controlSize(.small)
             } else if !engines.appleReady && !engines.busy {
-                if engines.locales.contains(engines.localeID) {
-                    Button("Download Language") { engines.prepareApple(download: true) }
-                } else {
-                    Button("Check Again") { engines.prepareApple() }
-                }
+                Button("Try Again") { engines.prepareApple() }
             }
             Text(engines.appleReady ? "On-device dictation · One language at a time" : engines.appleStatus)
                 .font(.caption)

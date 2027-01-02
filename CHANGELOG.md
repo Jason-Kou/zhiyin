@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [1.1.2] - 2027-01-01
+
+### Changed
+- Apple Dictation downloads a missing language automatically when you switch to it, change the dictation language, or launch ZhiYin. If the download fails, **Try Again** appears in Settings → General.
+
 ### Fixed
 - The paste log in `/tmp/zhiyin-injector.log` no longer contains dictated text or clipboard content, only times, lengths and status. History is unchanged.
 
